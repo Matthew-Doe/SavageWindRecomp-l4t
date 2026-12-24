@@ -1,0 +1,11 @@
+# What Landfall Setup needs to know about this game (Landfall: tools/setup). Each step is a program and its arguments,
+# run in this folder; {python}, {dump}, {build} and {target} are filled in.
+name = The Legend of Zelda: Breath of the Wild
+short = Breath of the Wild
+version = 1.9.0
+dump = Choose the folder of your own dump, with exefs and romfs in it, and aoc1 and aoc2 if you have the DLC.
+check = {python} tools/switch_check.py {dump}
+build = {python} tools/switch_build.py {dump}/exefs {build}
+made = swgame.so
+network = {python} tools/switch_copy.py {dump} {build} --ssh {target}
+folder = {python} tools/switch_copy.py {dump} {build} --folder {target}
