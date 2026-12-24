@@ -1,182 +1,59 @@
-<p align="center"><img src="docs/media/banner.png" alt="Savage Wind" width="640"></p>
+<p align="center"><img src="docs/media/banner.png" alt="Savage Wind Recomp" width="580"></p>
 
-<p align="center">
-  <a href="https://github.com/Revivedx/SavageWindRecomp/releases/latest"><b>Download</b></a> ·
-  <a href="#get-started">Get started</a> ·
-  <a href="docs/STATUS.md">Status</a> ·
-  <a href="docs/FAQ.md">FAQ</a> ·
-  <a href="https://github.com/Revivedx/SavageWindRecomp/issues">Issues</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
-</p>
+# Savage Wind Recomp for Switch OLED
 
-**Savage Wind Recomp** is a work-in-progress static recompilation of *The Legend of Zelda: Breath of the Wild*
-(Nintendo Switch, version 1.9.0) into a native application for Windows, Linux and macOS on Apple Silicon, built from
-your own copy of the game.
+This experimental fork runs *Breath of the Wild* 1.9.0 on the Nintendo Switch OLED with Switchroot L4T. Savage Wind recompiles the CPU code to AArch64. The game SDK runs its own NVN renderer, with [Landfall](https://github.com/Matthew-Doe/landfall-l4t) handling the GPU and display.
 
-<p align="center">
-  <img src="https://i.imgur.com/BaTJyr9.jpg" alt="Screenshot of Savage Wind" width="24%">
-  <img src="https://i.imgur.com/USibLkg.jpg" alt="Screenshot of Savage Wind" width="24%">
-  <img src="https://i.imgur.com/z6dHHLP.jpg" alt="Screenshot of Savage Wind" width="24%">
-  <img src="https://i.imgur.com/p12wEHG.jpg" alt="Screenshot of Savage Wind" width="24%">
-</p>
-<p align="center"><sub>Screenshots taken in Savage Wind. The game is © Nintendo; you need your own copy to run it.</sub></p>
+**To play, you don't need this repository:** [Landfall](https://github.com/Matthew-Doe/landfall-l4t#play) has the two downloads and the steps. This page is for building it yourself.
 
-<p align="center"><img src="docs/media/progress/overall.svg" alt="Overall progress" width="420"></p>
+[Build for L4T](#build-for-l4t) · [Run on the OLED](#run-on-the-oled) · [Upstream Savage Wind](https://github.com/Revivedx/SavageWindRecomp)
 
-> [!IMPORTANT]
-> **No game files are included.** You need your own legally obtained copy of the game, updated to **version 1.9.0**
-> and dumped from **your own** Nintendo Switch. This project does not provide game files, keys, firmware, dumping or
-> decryption tools, or instructions on how to obtain them. The game code is recompiled locally, on your machine,
-> from your files.
+Great Plateau gameplay has been tested with Joy-Con input, audio and 1280×720 NVDC. The tested target is the 4 GB OLED with kernel 4.9.140-l4t and NVIDIA R32.7.4. See [the OLED development notes](docs/SWITCH-OLED-L4T.md) for current limits.
 
-> [!NOTE]
-> **Made almost entirely with AI.** Nearly all of the code, tooling, reverse engineering and documentation is written
-> by an AI (Anthropic's Claude, through Claude Code), directed, tested and reviewed by a human. It builds on
-> [LAS Recomp](https://github.com/peiikai/LASRecomp), made the same way. If you don't trust code written by AI, you
-> can simply ignore this project.
+## Build for L4T
 
-> [!WARNING]
-> **This is a beta.** The whole game can be finished from start to end, and as of Beta 1 no known bug stops you
-> from progressing, but expect bugs and crashes in some places, and some mechanics that break above 30 fps
-> ([#425](https://github.com/Revivedx/SavageWindRecomp/issues/425)). If a cutscene freezes or breaks, lower the frame
-> rate to 30 fps for that scene.
->
-> **Please read the [FAQ](docs/FAQ.md) before asking** about game file formats, mod support or testing. Many great
-> contributors help out, but every review, approval and release test is done by one person with limited hardware.
+Use your own local BOTW **1.9.0** files in `extracted/exefs/` and `extracted/romfs/`. The build needs Clang, LLD, Make, Python and the Linux dependencies in the [Linux source build guide](docs/linux.md#building-from-source). For cross-building, provide an ARM64 `SYSROOT` and the target SDL3, FFmpeg, Vulkan, shaderc and zlib development files in that sysroot or an ARM64 `DEPS` prefix. Build on a workstation to keep the large compilation off the OLED.
 
-## Features
+```sh
+git clone https://github.com/Matthew-Doe/SavageWindRecomp-l4t.git
+git clone https://github.com/Matthew-Doe/landfall-l4t.git
+cd SavageWindRecomp-l4t
 
-- The whole game and both DLC, from your own copy
-- Frame rates from 30 to 360 fps, or your display's own rate
-- Resolutions up to 4K and beyond, and ultrawide
-- Upscaling with NVIDIA DLSS (and DLAA), Intel XeSS, AMD FSR 3, FSR 4 and FSR 1
-- Frame generation with AMD FSR 3 or NVIDIA DLSS (RTX 40 and newer; 3x and 4x on RTX 50)
-- Ray tracing (work in progress, off by default): traced sun shadows, reflections and indirect light, with RT
-  presets, on graphics cards that have it
-- Graphics presets from Potato, below console quality, to Savage, far beyond it
-- Longer draw distance, sharper shadows, adjustable field of view, colour grading and HDR
-- Keyboard and mouse with real mouse camera, and any controller, gyro included (Steam Input, DSU servers, handhelds)
-- Button prompts that match your device, and Xbox and PlayStation button packs in one click through SWMM+
-- Save profiles, backups, a custom save folder, and Wii U / Cemu save import
-- Steam Deck and PC handhelds, and Add to Steam
-- One-click updates from Savage Wind Configuration, with Stable or Nightly builds
-- Mods: a mod loader with load order and conflicts, and [SWMM+](https://github.com/Revivedx/SWMMPlus), which ports
-  Wii U and Switch 1.6.0 mods to 1.9.0 ([Mods](#mods))
-- 85 achievements (off by default), many with a reward: the items only amiibo figures drop
-- Photo mode, colour vision filters, accessibility options, cheats and a teleport
-  ([Cheats and assists](docs/cheats-and-assists.md))
-- Discord Rich Presence (off by default)
-- Tilink Beats (experimental, off by default): a radio for the Master Cycle Zero, with the game's own music or your
-  YouTube Music ([Tilink Beats](docs/tilink-beats.md))
+python3 -m venv tools/venv
+tools/venv/bin/pip install lz4 capstone unicorn
+make ARCH=aarch64 gen
 
-## Get started
+make -j4 ARCH=aarch64 B=build/lf-embedded \
+  SYSROOT=/path/to/arm64-sysroot DEPS=/path/to/arm64-deps \
+  LANDFALL_DIR="$PWD/../landfall-l4t"
+```
 
-**You need:** your own game files (see [Game files](docs/game-files.md)), Windows 10 or later or Linux on x86-64, a
-GPU with Vulkan 1.3, 8 GB of RAM (16 GB with integrated graphics), a 4-thread CPU with SSE4.2 (AVX2 runs faster) and
-about 20 GB of free disk space. On a Mac: Apple Silicon (M1 or later) and macOS 15 or later; Intel Macs are not
-supported.
+For direct NVDC, also pass `NVBUF=/path/to/r32.7.4-multimedia-headers` and, when needed, `DRM=/path/to/target-drm-headers`. The build can use SDL3 without the NVDC headers.
 
-1. Download the latest build from [Releases](https://github.com/Revivedx/SavageWindRecomp/releases/latest):
-   - **Windows:** the file ending in `windows.zip`. Extract it to a folder you can write to, not Program Files.
-   - **Linux and Steam Deck:** the file ending in `x86_64.AppImage`. Make it executable and run it
-     ([docs/linux.md](docs/linux.md)).
-   - **Linux on ARM:** the file ending in `aarch64.AppImage`. It is highly experimental.
-   - **macOS (Apple Silicon):** the file ending in `macOS.dmg`. Open it and drag **Savage Wind** onto Applications.
-     It isn't notarized, so the first time Control-click the app and choose **Open**
-     ([docs/macos.md](docs/macos.md)). Experimental: the maintainers don't test macOS themselves.
-2. Start it and choose the folder with your extracted game (`exefs/` and `romfs/`). Then choose **Set up game files**.
-   It checks the version, copies the files and recompiles the game code once, about 15 minutes on a 12-thread CPU.
-   Your own files aren't changed.
-3. Play. Settings and languages are in the game's Options. **Savage Wind Configuration** has your game files and the
-   rest of the settings.
+Keep `build/lf-embedded/savagewind`, `swgame.so` and `swgame.so.id` from the same build together. Copy them and the required ARM64 shared libraries to the OLED. Rebuild the pair together after changing generator settings or build inputs.
 
-**Updating:** from version 0.5.1 on, Savage Wind Configuration updates it in one click, on Windows and in the Linux
-AppImages. Before that, extract the new zip over the old folder or use the new AppImage. On a Mac, drag the new
-release's app over the old one. Your game files, saves and settings stay.
+## Run on the OLED
 
-Something wrong? See the [FAQ](docs/FAQ.md), which also lists the known issues.
+Start from an active X11 session as a normal user. Keep a writable scratch profile and provide the absolute path to your own `extracted` directory. The example assumes the executable and game library are in the same directory.
 
-## Saves
+```sh
+cd /path/to/copied-build
+profile=$(mktemp -d "$HOME/savagewind-l4t.XXXXXXXX")
+ln -s /path/to/extracted "$profile/extracted"
+SAVAGEWIND_DATA_ROOT="$profile" \
+SAVAGEWIND_GAME_LIB="$PWD/swgame.so" \
+SAVAGEWIND_GRAPHICS=landfall LANDFALL_PRESENT=sdl3 \
+  ./savagewind
+```
 
-Saves are in the `save` folder of Savage Wind's data folder: next to `savagewind.exe` on Windows, in
-`~/.local/share/savagewind/save/` on Linux and the Steam Deck, and in
-`~/Library/Application Support/local.savagewind/save/` on a Mac. To back them up or move them, close the game and copy
-the whole folder. More in [Saves](docs/saves.md), including profiles and Wii U / Cemu import.
+For output straight to the panel, as players use it, make Landfall's package from this build with `package/make.sh` in the Landfall repository. Its start service stops the desktop and brings it back.
 
-## Cheats, assists and amiibo
+Without a compiler set up, `python3 tools/switch_build.py` builds the game library with a bundled compiler (`tools/fetch_zig.sh`), and `tools/switch_check.py` and `tools/switch_copy.py` check a dump and copy it to the Switch. Landfall Setup is a window around these three.
 
-Colour vision for colour-blind players, god mode, infinite stamina, damage and weapon wear settings, items, rupees,
-weather, teleporting and the virtual amiibo reader: how to use them in [Cheats and assists](docs/cheats-and-assists.md).
+Keep the game, saves, extracted data and generated files to yourself.
 
-## Mods
+For desktop Vulkan use the [Linux guide](docs/linux.md) or [Windows guide](docs/BUILD-windows.md). The [contributing guide](CONTRIBUTING.md) explains repository policy and tests.
 
-Since Beta 1, Savage Wind loads mods from the `mods` folder next to it, with a **Mods** tab to turn them on and set
-their order. Mods are other people's work: Savage Wind doesn't check, test or support them,
-and isn't responsible for what they do, including if they break the game or your saves. Back up your saves before
-trying one. Releases never include mods. In the future we may point to mods we've found to play well with Savage Wind.
-More in the [FAQ](docs/FAQ.md#can-i-use-mods).
+## Credits
 
-## Status
-
-| Area | Share | Progress |
-|---|---|---|
-| Core game | 45% | ![Core game](docs/media/progress/area-core-game.svg) |
-| Platforms and input | 15% | ![Platforms and input](docs/media/progress/area-platforms-and-input.svg) |
-| Performance | 15% | ![Performance](docs/media/progress/area-performance.svg) |
-| Graphics options | 12% | ![Graphics options](docs/media/progress/area-graphics-options.svg) |
-| Player features | 13% | ![Player features](docs/media/progress/area-player-features.svg) |
-
-Every part, what it means and how the average is calculated: [Status](docs/STATUS.md).
-
-## Controls
-
-Any controller SDL knows works. Keyboard and mouse defaults:
-
-| Action | Key | Action | Key |
-|---|---|---|---|
-| Move | W A S D | Camera | Mouse |
-| Jump | Space | Sprint / back | Left Shift |
-| Interact | E | Attack | Left click |
-| Shield | Right click | Bow | F |
-| Rune | Q | Throw | R |
-| Inventory | Tab | Map | M |
-
-Every action can be rebound in the game's Options. All the keys: [Controls](docs/controls.md).
-
-## Found a bug?
-
-Read the [FAQ](docs/FAQ.md) first: issues about something it already covers are closed right away. Use the latest
-release and game version 1.9.0, search the [existing issues](https://github.com/Revivedx/SavageWindRecomp/issues?q=is%3Aissue),
-and [open one](https://github.com/Revivedx/SavageWindRecomp/issues/new/choose) with your `savagewind.log`. On a crash
-or a cutscene bug, attach your zipped `save` folder too. Reports without these are closed after 24 hours. Turn every
-mod off and check that the bug still happens. A bug that goes away without mods belongs in
-[SWMM+'s issues](https://github.com/Revivedx/SWMMPlus/issues), where it's narrowed down to the mod at fault.
-
-## Contributing and building
-
-Open pull requests against the [`test`](https://github.com/Revivedx/SavageWindRecomp/tree/test) branch, which has
-everything ahead of the latest release. See [CONTRIBUTING.md](CONTRIBUTING.md). To build from source:
-[Windows](docs/BUILD-windows.md), [Linux](docs/linux.md) and [macOS](docs/macos.md).
-
-## Respect copyright
-
-- *The Legend of Zelda: Breath of the Wild* is © Nintendo. This is a fan project. It is not affiliated with,
-  endorsed by or sponsored by Nintendo. *Nintendo Switch* and *The Legend of Zelda* are trademarks of Nintendo.
-- This repository contains no game files, no game code (also not the C code the recompiler generates from it), no
-  assets, no fonts, no keys - and release builds won't either.
-- The game code you generate and the build made from it contain Nintendo's code. They are for your own use only:
-  don't share them, upload them or ship them.
-- Issues, pull requests or discussions that contain game files, keys, generated code or links to pirated copies
-  will be removed. Piracy is not supported in any way.
-- Follow the copyright laws of your country. Dumping a game you own for personal use is legal in some countries and
-  not in others; that is your responsibility.
-
-## Credits and license
-
-Built on **[LAS Recomp](https://github.com/peiikai/LASRecomp)** by peiikai (MIT), with
-[TotK Recomp](https://github.com/valentderah/totk-pc-recomp) by Valiantsin Dzerakh (MIT) and
-[Ryujinx](https://github.com/Ryujinx/Ryujinx) (MIT) as references. Full list and the licenses of what releases bundle:
-[Credits](docs/third-party.md).
-
-Savage Wind Recomp's own code is under the [MIT License](LICENSE). The license covers this project's code only: it
-grants nothing for Nintendo's game, which you must supply yourself.
+Forked from [Savage Wind Recomp](https://github.com/Revivedx/SavageWindRecomp), which builds on [LAS Recomp](https://github.com/peiikai/LASRecomp). See [MIT License](LICENSE) and [third-party notices](docs/third-party.md). Project development is AI-assisted and checked on hardware. *The Legend of Zelda: Breath of the Wild* is © Nintendo. Supply your own game files.

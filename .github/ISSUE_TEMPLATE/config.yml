@@ -1,23 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Feature idea or enhancement? Use Discussions
-    url: https://github.com/Revivedx/SavageWindRecomp/discussions
-    about: "Enhancements are asked for in Discussions, under Ideas & Enhancements. Issues are only for bugs."
-  - name: Question? Use Discussions
-    url: https://github.com/Revivedx/SavageWindRecomp/discussions
-    about: "Questions go in Discussions. Issues are only for bugs."
-  - name: FAQ and known issues
-    url: https://github.com/Revivedx/SavageWindRecomp/blob/main/docs/FAQ.md
-    about: "Read this first: issues about something it already covers are closed right away."
-  - name: Before you report a bug
-    url: https://github.com/Revivedx/SavageWindRecomp/blob/main/docs/FAQ.md#reporting-a-problem
-    about: The supported versions, where savagewind.log is, and what every report needs.
-  - name: Latest release and known issues
-    url: https://github.com/Revivedx/SavageWindRecomp/releases/latest
-    about: Downloads, what's new, and the issues already known in this release.
-  - name: A problem that only happens with a mod?
-    url: https://github.com/Revivedx/SWMMPlus/issues
-    about: "Turn your mods off in SWMM+ or the Mods tab first. If the problem goes away, report it on SWMM+'s issues, naming the mod."
-  - name: Want to share code or a fix?
-    url: https://github.com/Revivedx/SavageWindRecomp/blob/main/CONTRIBUTING.md#pull-requests
-    about: "Don't open an issue for it: open a pull request against the test branch. Issues that share code are closed."
+  - name: A problem on the Switch
+    url: https://github.com/Matthew-Doe/landfall-l4t/issues/new/choose
+    about: Reports about playing on the Switch go to Landfall, also when you are not sure which part is at fault.
+  - name: A problem on a PC
+    url: https://github.com/Revivedx/SavageWindRecomp/blob/main/CONTRIBUTING.md#reporting-bugs
+    about: This version is only for the Switch. For Windows and Linux PCs use the original Savage Wind Recomp, and report there what happens there.

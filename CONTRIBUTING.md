@@ -1,122 +1,63 @@
-# Contributing to Savage Wind Recomp
+# Contributing
 
-Thanks for wanting to help! Bug reports, testing on different hardware and code contributions are all welcome.
+This is the Switch version of [Savage Wind Recomp](https://github.com/Revivedx/SavageWindRecomp), called upstream below. It works together with [Landfall](https://github.com/Matthew-Doe/landfall-l4t).
 
-> [!NOTE]
-> This project is developed mostly with AI (see the README). Contributions written by hand, with AI assistance or
-> anything in between are equally welcome - what matters is that a change works, is tested, and follows the rules
-> below.
+| You have | It goes to |
+| --- | --- |
+| A problem on the Switch | [Landfall's issues](https://github.com/Matthew-Doe/landfall-l4t/issues) |
+| A problem on a PC | upstream, with upstream's own version |
+| A change only the Switch needs: Landfall mode, AArch64, the tools that build and copy the game library | a pull request here |
+| A change that also helps on a PC | upstream first, by [upstream's rules](https://github.com/Revivedx/SavageWindRecomp/blob/main/CONTRIBUTING.md). Then we take it from there |
 
-## The one hard rule: no Nintendo files
+Never send a Switch problem to upstream. They don't make this version.
 
-Nothing owned by Nintendo may ever be committed or attached to an issue or pull request:
+## No game files
 
-- no copies of the game in any form, no keys, no firmware
-- no extracted game files (`extracted/`), no generated code (`generated/`), no fonts (`.bfttf` / Switch `.ttf`)
-- no game assets of any kind: textures, models, shaders, music, text, level files - also not "just one file for
-  testing"
-- no links to any of these, and no instructions for dumping or decrypting them
-- no code, headers or documentation copied from decompilation projects (such as ZeldaRET): Savage Wind's code is
-  written from what we find in our own copy of the game, and the game's code itself is only ever recompiled on the
-  player's machine
+Upstream's hard rule applies here too. None of this may be in a commit, an issue or a pull request:
 
-Pull requests that include Nintendo files can't be merged and will be closed. Screenshots and short clips of the
-game in bug reports are fine, and so are your own save files, zipped and attached to the issue: a crash or a problem
-with the game's mechanics can often only be followed from the save. Saves are for issues: don't commit them.
+- the game in any form, keys, firmware
+- extracted files (`extracted/`), generated code (`generated/`), a built `swgame.so`, the game's fonts, textures, models, shaders, music or text
+- links to any of these, or instructions for dumping or decrypting them
+- code, headers or documentation from decompilation projects
+- saves, logs and recordings, in commits
 
-## Moderation
+## Taking changes from upstream
 
-Savage Wind has no public Discord or other community channels: bugs, requests and code all go through GitHub. If you
-want to contribute and coordinate with the rest of the contributors, you can contact the maintainer on Discord
-(`@ReviveDx`) or through [revi.contact](https://revi.contact). It's one person's project with the help of
-contributors, and every contribution is reviewed and tested by the maintainer before it goes into `test`.
+**What to take from**
 
-Issues, pull requests and comments that share, link to or ask for copies of the game, keys, firmware or dumping and
-decryption tools are removed. An account that does it again is blocked.
+- Only from upstream's `test` or `main` branch. Code in someone's open pull request or fork is not upstream's yet: wait until it is merged, or ask its author.
+- Fixes and speed-ups in the parts the Switch uses: the recompiler (`tools/`), the CPU, kernel, services, sound, input and saves in `runtime/`.
+- Leave out what the Switch does not use: the Vulkan renderer, DLSS, FSR, XeSS and ray tracing, Windows and macOS code, the updater, and `.github/`. An exception is a small shared fix that would otherwise make later updates harder.
+- Never take a compiler profile (`*.profdata`). It belongs to one processor and one compiler.
 
-Issues are for bug reports. Feature ideas and enhancements go in [Discussions](https://github.com/Revivedx/SavageWindRecomp/discussions) under Ideas & Enhancements, and questions go in Questions there too. Don't open an issue to share code, patches or changed files: open a
-pull request against `test` instead (see [Pull requests](#pull-requests)), so the change can be reviewed, tested and
-credited to you. Issues that share code are closed with a pointer here, and an account that keeps opening them after
-that is blocked.
+**How to take it**
 
-## Which branch to work on
+1. Start a branch for this one upstream change. Don't mix it with changes of our own.
+2. A whole commit: `git cherry-pick -x COMMIT`. This keeps the author and names the source. Never put someone else's work in under your own name.
+3. A part of a commit: make a new commit that says `From upstream COMMIT by AUTHOR`, and what you left out and why. Add `Co-authored-by:` with the name and address from the original commit.
+4. Everything since the last time: `git merge` upstream's `test`. Don't rebase, and don't squash: the next merge needs the shared history. The version we started from is `072b4ad`.
+5. When there is a conflict, keep what Landfall needs. Look above all at `landfall_observe` and `landfall_forbidden_call` in `runtime/dispatch.c`, at pausing and preemption in `runtime/kernel.c`, and at every place that asks `landfall_graphics_active()`.
 
-- **`test`** is where development happens. It has every change that is implemented and being tested, ahead of the
-  latest release: the most up-to-date code, but not an official release.
-- **`main`** only moves for a release. Once `test` has been tested well, it goes into `main` through a pull request
-  and the release is published from it.
-- **Base your work on `test` and open pull requests against `test`.** `main` is an older state, so work based on it
-  often repeats what `test` already has. Before you start, look at `test`: its [Status](docs/STATUS.md) page says what
-  is done, in progress and planned.
+**What to check**
 
-## Read the FAQ before opening an issue
+- **Licence.** New code in `third_party/`, or code that names another project: is its licence compatible with MIT, and is its text there? Then add it to `docs/third-party.md` here and to `package/THIRD_PARTY.md` in Landfall.
+- **Game data.** Upstream has a few lists of places in the game's code and short patches. Take them unchanged with the change that needs them. Don't add any of our own to a commit from upstream.
+- **Privacy and network.** Anything new that downloads, uploads or reports something stays off on the Switch.
+- **The game library's id.** It changes with every edit to the generator's files, even to a comment, with its flags, and with a few headers (`GAMELIB_SRCS` in the `Makefile`). Compare `make ARCH=aarch64 switch-build-info` before and after. If it changed, every player has to build the game again: say so in the pull request, and collect such changes for one release.
+- **Tests.** Without game files, on a PC: `test-landfall` below, the test of whatever else you touched, and for the generator `test_layout.py`, `test_locals.py`, `test_simd.py`, `test_cache_lift.py` and `test_dispatch_cache.py` in `tools/`. They need the Python modules lz4, capstone and unicorn.
 
-The [FAQ](docs/FAQ.md) answers the common questions and lists the known issues. An issue about something it already
-covers is closed right away, with a comment that says why and links the entry:
+  ```sh
+  make ARCH=aarch64 LANDFALL_DIR=/path/to/landfall-l4t B=build/landfall-host-tests test-landfall
+  ```
 
-- **A question the FAQ answers**, or a problem it gives a solution or workaround for.
-- **A new report of a known issue:** closed as a duplicate and pointed to the issue that tracks it. Add what you know
-  there. The tracking issues themselves stay open.
-- **Performance or graphics on an older or integrated GPU:** goes on
-  [#589](https://github.com/Revivedx/SavageWindRecomp/issues/589).
-- **Something that breaks at high frame rates:** goes on
-  [#425](https://github.com/Revivedx/SavageWindRecomp/issues/425).
-- **A request the FAQ has already answered**, such as other platforms, other versions of the game or multiplayer.
+- **On the Switch.** The same save and the same place, before and after: picture, sound, input, saving, a clean end. For a speed-up, compare the frame times of at least two runs each. Upstream's numbers come from PCs and say little about the Switch. Leave out what brings nothing here.
 
-If you tried what the FAQ says and the problem is still there on the latest release, say so in your report and attach
-`savagewind.log`, and it stays open. If yours was closed and that is the case, comment with the log and it is reopened.
+## Changes of our own
 
-## Reporting bugs
+- One change per commit, with its tests. Each commit builds.
+- Match the code around it. Comments say why, not what.
+- PC behaviour stays as it is upstream, unless the change is about the Switch. That keeps later merges small.
+- If a change needs a matching one in Landfall, link the two pull requests. They go into the same release.
+- No personal paths, addresses or names in code, comments or commit messages.
 
-Open a GitHub issue with:
-
-- your platform (Windows / Linux), hardware (CPU, GPU) and window size
-- the Savage Wind version: a release (e.g. 0.2.0-alpha.2), or the `test` commit you built
-- the game version (the `main` build id that `python tools/sw_probe.py` prints; 1.9.0 is the only one supported)
-- what you did, what happened, and what you expected
-- a screenshot or short clip if it's visual
-- for crashes: the log the app prints to the terminal (run it from a terminal to capture it)
-
-## Building
-
-See [docs/BUILD-windows.md](docs/BUILD-windows.md) for Windows and
-[docs/linux.md](docs/linux.md) for Linux. In short: put your own 1.9.0 files in `extracted/`, `make gen` once to
-recompile the game code from them, then `make -j`.
-
-## Project layout
-
-- `tools/gen.py` - the recompiler: translates the game's executables into C (`generated/`, never committed).
-  `tools/layout.py` places the modules; `tools/ghidra/` queries a Ghidra project of the game (yours, built locally).
-- `runtime/` - the host side:
-  - `kernel.c`, `loader.c`, `ipc.c`, `services/` - the Switch OS replacement
-  - `hle/` - host replacements (NVN bootstrap, input, movies, heaps, ...)
-  - `nvn/` - the graphics layer: command recording (`cmdbuf.c`), objects (`objects.c`), the Vulkan backend
-    (`vulkan/`), the Maxwell shader translator (`maxwell/translate.c`); `metal.m` / `renderer.m` are LAS Recomp's
-    macOS backend, kept but not maintained here (Windows and Linux are the targets)
-  - `ui/` - the ImGui overlay menu and the start screen
-- `docs/SAVAGE-WIND.md` - developer notes (in Spanish): what changed from LAS Recomp, the boot so far, debugging
-  switches (`SAVAGEWIND_*` environment variables).
-
-## Testing your change
-
-- Build cleanly (`make -j`). If you touch rendering, say which GPU and driver you tested on.
-- Test in game, and look at the result: a fix isn't verified until you've seen it work. `SAVAGEWIND_SHOT_AT=<frame>`
-  saves screenshots; many more debug hooks are documented where they're defined (grep for `getenv("SAVAGEWIND_`).
-- State that belongs to one boot must be reset when the game reboots in place: use an `RT_ON_RESET` hook (see
-  `runtime/hle.h`).
-
-## Code style
-
-- Match the surrounding code: its naming, structure and comment density. Comments explain *why* (what the game does,
-  what an address is, which bug showed the problem), not what the next line does.
-
-## Pull requests
-
-- Open it against `test`, on top of its latest commit (see "Which branch to work on").
-- Keep each pull request focused on one change; small is easier to review.
-- Describe what changed, why, and how you tested it.
-- Don't include personal paths or information in code, comments or commit messages.
-
-## License
-
-By contributing, you agree that your contributions are licensed under the project's [MIT License](LICENSE).
+Upstream's guide has an overview of the [project layout](https://github.com/Revivedx/SavageWindRecomp/blob/main/CONTRIBUTING.md#project-layout). By contributing you agree that your work is under the [MIT licence](LICENSE).
