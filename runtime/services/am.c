@@ -1,13 +1,18 @@
 // Applet manager (appletOE), apm, and lm.
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "../hle.h"
 #include "../ipc.h"
+#include "../landfall_probe.h"
 #include "../language.h"
+#include "vi.h"
 
 #define AM_NO_MESSAGE MAKE_RESULT(128, 3)
 #define AM_NO_DATA MAKE_RESULT(128, 2)
+#define VI_OPERATION_FAILED MAKE_RESULT(114, 1)  // Eden vi_results.h
+#define APPLET_RESOURCE_USER_ID 0x1234ULL
 
 static uint32_t msg_event_r, msg_event_w;
 static KEvent *msg_event;
@@ -15,11 +20,15 @@ static uint32_t msg_queue[16];
 static int msg_count;
 
 static bool preselected_popped;
+static _Atomic uint32_t idle_time_detection_extension;
+static _Atomic uint32_t game_play_recording_state;
 RT_ON_RESET(am_reset) {  // (reboot: the message queue starts over with FocusStateChanged)
     msg_event = NULL;
     msg_event_r = msg_event_w = 0;
     msg_count = 0;
     preselected_popped = false;
+    atomic_store_explicit(&idle_time_detection_extension, 0, memory_order_relaxed);
+    atomic_store_explicit(&game_play_recording_state, 0, memory_order_relaxed);
 }
 
 static void am_init_once(void) {
@@ -62,6 +71,11 @@ static void unhandled(const char *iface, uint32_t cmd) {
 }
 #define UNHANDLED(iface) unhandled(iface, req->cmd)
 
+static bool am_handheld(void) {
+    const char *mode = getenv("SAVAGEWIND_OPERATION_MODE");
+    return mode && !strcmp(mode, "handheld");
+}
+
 static void common_state_getter(Service *s, IpcReq *req, IpcResp *resp) {
     (void)s;
     switch (req->cmd) {
@@ -78,15 +92,37 @@ static void common_state_getter(Service *s, IpcReq *req, IpcResp *resp) {
         }
         kunlock();
         break;
-    case 5: OUT(uint8_t, 0) = 1; resp_size(resp, 1); break;   // GetOperationMode: docked
-    case 6: OUT(uint32_t, 0) = 1; resp_size(resp, 4); break;  // GetPerformanceMode: boost
+    case 5: OUT(uint8_t, 0) = !am_handheld(); resp_size(resp, 1); break;   // GetOperationMode
+    case 6: OUT(uint32_t, 0) = !am_handheld(); resp_size(resp, 4); break;  // GetPerformanceMode
     case 8: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;   // GetBootMode
     case 9: OUT(uint8_t, 0) = 1; resp_size(resp, 1); break;   // GetCurrentFocusState: in focus
     case 13: case 61: resp->copy_handles[resp->ncopy++] = new_event(); break;
+    case 50: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;  // IsVrModeEnabled
+    case 54:  // EndVrModeEx. The applet already uses the non-VR display path.
+        if (req->data_size && landfall_graphics_active())
+            landfall_stop("invalid EndVrModeEx request");
+        break;
     case 60: {  // GetDefaultDisplayResolution
-        int w = getenv("SAVAGEWIND_DISPLAY_W") ? atoi(getenv("SAVAGEWIND_DISPLAY_W")) : 1920;
-        LOG("[am] GetDefaultDisplayResolution -> %dx1080\n", w);
-        OUT(int32_t, 0) = w; OUT(int32_t, 4) = 1080; resp_size(resp, 8); break;
+        bool handheld = am_handheld();
+        const char *width = getenv("SAVAGEWIND_DISPLAY_W");
+        int w = handheld ? 1280 : (width ? atoi(width) : 1920);
+        int h = handheld ? 720 : 1080;
+        LOG("[am] GetDefaultDisplayResolution -> %dx%d\n", w, h);
+        OUT(int32_t, 0) = w; OUT(int32_t, 4) = h; resp_size(resp, 8); break;
+    }
+    case 66: {  // SetCpuBoostMode (libnx appletSetCpuBoostMode)
+        uint32_t mode;
+        if (req->data_size == sizeof mode) {
+            memcpy(&mode, req->data, sizeof mode);
+            if (mode <= 1) {
+                // The host governor owns clocks. FastLoad is advisory on this backend.
+                LOG("[am] SetCpuBoostMode mode=%u (host clock policy retained)\n", mode);
+                break;
+            }
+        }
+        if (landfall_graphics_active()) landfall_stop("invalid applet CPU boost mode");
+        UNHANDLED("ICommonStateGetter");
+        break;
     }
     default: UNHANDLED("ICommonStateGetter");
     }
@@ -98,6 +134,35 @@ static void self_controller(Service *s, IpcReq *req, IpcResp *resp) {
     case 0: LOG("[am] application requested exit\n"); exit(0);
     case 9: resp->copy_handles[resp->ncopy++] = new_event(); break;
     case 40: OUT(uint64_t, 0) = 1; resp_size(resp, 8); break;  // CreateManagedDisplayLayer
+    case 62: {  // SetIdleTimeDetectionExtension (Eden self_controller.cpp)
+        uint32_t extension = UINT32_MAX;
+        bool valid = req->data_size == sizeof extension && req->data &&
+                     !req->nx && !req->na && !req->nb && !req->nc &&
+                     !req->ncopy && !req->nmove && !req->ndomain_in;
+        if (valid) memcpy(&extension, req->data, sizeof extension);
+        if (!valid || extension > 2) {
+            if (landfall_graphics_active())
+                landfall_stop("invalid idle time detection extension");
+            UNHANDLED("ISelfController");
+            break;
+        }
+        atomic_store_explicit(&idle_time_detection_extension, extension, memory_order_relaxed);
+        LOG("[am] SetIdleTimeDetectionExtension=%u (no idle policy)\n", extension);
+        break;
+    }
+    case 44: {  // CreateManagedDisplaySeparableLayer
+        // Eden display_layer_manager.cpp creates one managed layer in the
+        // Default display and returns 0 for the unsupported recording layer.
+        uint64_t layer_id = 0;
+        if (!vi_create_managed_layer(APPLET_RESOURCE_USER_ID, 0, &layer_id)) {
+            resp->result = VI_OPERATION_FAILED;
+            break;
+        }
+        OUT(uint64_t, 0) = layer_id;
+        OUT(uint64_t, 8) = 0;
+        resp_size(resp, 16);
+        break;
+    }
     case 69: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;
     default: UNHANDLED("ISelfController");
     }
@@ -106,7 +171,7 @@ static void self_controller(Service *s, IpcReq *req, IpcResp *resp) {
 static void window_controller(Service *s, IpcReq *req, IpcResp *resp) {
     (void)s;
     switch (req->cmd) {
-    case 1: OUT(uint64_t, 0) = 0x1234; resp_size(resp, 8); break;  // GetAppletResourceUserId
+    case 1: OUT(uint64_t, 0) = APPLET_RESOURCE_USER_ID; resp_size(resp, 8); break;  // GetAppletResourceUserId
     default: UNHANDLED("IWindowController");
     }
 }
@@ -188,6 +253,22 @@ static void application_functions(Service *s, IpcReq *req, IpcResp *resp) {
     // GetHealthWarningDisappearedSystemEvent: BOTW 1.8.2 waits on it before its first frame; there is no
     // health warning screen here, so it is gone from the start
     case 210: resp->copy_handles[resp->ncopy++] = new_signaled_event(); break;
+    case 67: {  // SetGamePlayRecordingState
+        uint32_t state = UINT32_MAX;
+        bool valid = req->data_size == sizeof state && req->data &&
+                     !req->nx && !req->na && !req->nb && !req->nc &&
+                     !req->ncopy && !req->nmove && !req->ndomain_in;
+        if (valid) memcpy(&state, req->data, sizeof state);
+        if (valid && state <= 1) {
+            atomic_store_explicit(&game_play_recording_state, state, memory_order_relaxed);
+            LOG("[landfall] SetGamePlayRecordingState=%u (no capture backend)\n", state);
+            break;
+        }
+        if (landfall_graphics_active())
+            landfall_stop("invalid gameplay recording state");
+        UNHANDLED("IApplicationFunctions");
+        break;
+    }
     default: UNHANDLED("IApplicationFunctions");
     }
 }
@@ -224,18 +305,48 @@ SERVICE("appletOE", applet_oe) {
 // ------------------------------------------------------------------ apm
 static void apm_session(Service *s, IpcReq *req, IpcResp *resp) {
     (void)s;
+    if (req->cmd == 0) {  // SetPerformanceConfiguration
+        uint32_t mode = 0, configuration = 0;
+        bool observed = req->data_size == 8;
+        if (observed) {
+            memcpy(&mode, req->data, sizeof mode);
+            memcpy(&configuration, req->data + 4, sizeof configuration);
+            observed = mode == 0 && configuration == 0x92220008u;
+        }
+        if (!observed) {
+            if (landfall_graphics_active()) {
+                LOG("[landfall] refused apm:ISession configuration mode=%u config=%x size=%u\n",
+                    mode, configuration, req->data_size);
+                landfall_stop("refused apm:ISession configuration");
+            }
+            UNHANDLED("apm:ISession");
+        }
+        return;  // observed stock configuration; no clock change
+    }
+    if (landfall_graphics_active()) {
+        LOG("[landfall] refused apm:ISession command %u\n", req->cmd);
+        landfall_stop("refused apm:ISession command");
+    }
     if (req->cmd == 1) { OUT(uint32_t, 0) = 0x92220008; resp_size(resp, 4); }  // GetPerformanceConfiguration
 }
 
 SERVICE("apm", apm) {
     (void)s;
     if (req->cmd == 0) ipc_return_object(resp, service_new("apm:ISession", apm_session, NULL));
+    else if (landfall_graphics_active()) {
+        LOG("[landfall] refused apm command %u\n", req->cmd);
+        landfall_stop("refused apm command");
+    }
     else if (req->cmd == 1) { OUT(uint32_t, 0) = 1; resp_size(resp, 4); }
 }
 
 // ------------------------------------------------------------------ lm (guest log output)
 static void lm_logger(Service *s, IpcReq *req, IpcResp *resp) {
     (void)s; (void)resp;
+    if (landfall_graphics_active() && req->cmd != 0) {
+        LOG("[landfall] refused lm:ILogger command %u\n", req->cmd);
+        landfall_stop("refused lm:ILogger command");
+    }
     if (req->cmd != 0) return;
     IpcBuf *b = in_buf(req, 0);
     if (!b || !b->size) return;
@@ -260,4 +371,8 @@ static void lm_logger(Service *s, IpcReq *req, IpcResp *resp) {
 SERVICE("lm", lm) {
     (void)s;
     if (req->cmd == 0) ipc_return_object(resp, service_new("lm:ILogger", lm_logger, NULL));
+    else if (landfall_graphics_active()) {
+        LOG("[landfall] refused lm command %u\n", req->cmd);
+        landfall_stop("refused lm command");
+    }
 }

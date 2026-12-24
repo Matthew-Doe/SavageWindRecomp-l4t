@@ -3234,7 +3234,10 @@ static void cbuf_reach(Ctx *c, const uint64_t *code, size_t end) {
     }
 }
 
+#include "landfall_probe.h"
 ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, const ShaderKey *key) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_TRANSLATION, __func__);
+    sw_graphics_count_shader_translation();
     ShaderInfo *info = calloc(1, sizeof *info);
     info->stage = stage;
     Ctx *c = calloc(1, sizeof *c);

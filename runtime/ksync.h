@@ -8,7 +8,7 @@
 // futex). Where there is none (macOS, Windows 7) or SAVAGEWIND_KSYNC=0, every call goes to the pthread members
 // instead, as before.
 //   SAVAGEWIND_KSYNC_SPIN=<us>  how long a waiting thread spins before it sleeps (default 20, 0: never; and 0 on
-//                               machines with fewer than 6 logical processors)
+//                               machines with fewer than 6 logical processors unless the variable is set)
 #pragma once
 #include <pthread.h>
 #include <stdbool.h>

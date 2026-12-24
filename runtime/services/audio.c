@@ -8,6 +8,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "../landfall_probe.h"
 #include "../hle.h"
 #include "../settings.h"
 #include "../audio_mix.h"
@@ -641,15 +642,17 @@ static void wav_header(FILE *f, uint32_t bytes, uint32_t ch) {
     fseek(f, 0, SEEK_END);
 }
 
-// Bytes of float audio to keep queued ahead of the device: 4 frames of n samples, and at least 2 device periods.
-static int output_target(SDL_AudioStream *st, uint32_t rate, uint32_t n, uint32_t ch) {
+// Bytes of float audio to keep queued ahead of the device.
+static int output_target(SDL_AudioStream *st, uint32_t rate, uint32_t n, uint32_t ch,
+                         int device_periods) {
     if (!ch) ch = 2;
     int frame_sz = (int)(ch * sizeof(float));
     int target = 4 * (int)n * frame_sz;
     SDL_AudioSpec dev;
     int dev_frames = 0;
     if (st && SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(st), &dev, &dev_frames) && dev_frames > 0) {
-        int t = (2 * dev_frames * (int)rate / (dev.freq ? dev.freq : 48000) + (int)n) * frame_sz;
+        int t = (device_periods * dev_frames * (int)rate / (dev.freq ? dev.freq : 48000)
+                 + (int)n) * frame_sz;
         if (t > target) target = t;
         LOG("[audren] device %d Hz (%d ch), %d frames/period; queue target %d samples (%u ch)\n", dev.freq,
             dev.channels, dev_frames, target / frame_sz, ch);
@@ -667,7 +670,7 @@ static void *renderer_tick(void *arg) {
     uint64_t next = 0;
     struct timespec now;
     if (!r->stream_ch) r->stream_ch = audio_output_channels(g_settings.audio_output);
-    int target = output_target(r->stream, r->sample_rate, N, r->stream_ch);
+    int target = output_target(r->stream, r->sample_rate, N, r->stream_ch, 2);
     while (!r->quit) {
         int mode = g_settings.audio_output;
         uint32_t ch = audio_output_channels(mode);
@@ -676,7 +679,7 @@ static void *renderer_tick(void *arg) {
             SDL_DestroyAudioStream(r->stream);
             r->stream_ch = ch;
             r->stream = output_open(r->sample_rate, ch, NULL);
-            target = output_target(r->stream, r->sample_rate, N, ch);
+            target = output_target(r->stream, r->sample_rate, N, ch, 2);
         }
         int frame_bytes = (int)(N * ch * sizeof(float));
         if (r->stream) {
@@ -1156,8 +1159,8 @@ static void SDLCALL sdk_stream_get(void *u, SDL_AudioStream *st, int additional,
 }
 
 // Our threads (guest threads off the cores, so no core is held) wait on cv until *flag is set or the renderer
-// closes, taking the flag, at most timeout_ns: a reboot doesn't signal cv, so the wait is short and the thread
-// unwinds after it (rt_unwind_point).
+// closes, taking the flag, at most timeout_ns. A reboot doesn't signal cv,
+// so callers check for unwind after the short wait.
 static bool sdk_wait(pthread_cond_t *cv, bool *flag, uint64_t timeout_ns) {
     pthread_mutex_lock(&g_sdk_lock);
     if (!*flag && g_sdkren.open) {
@@ -1171,7 +1174,6 @@ static bool sdk_wait(pthread_cond_t *cv, bool *flag, uint64_t timeout_ns) {
     bool got = *flag;
     *flag = false;
     pthread_mutex_unlock(&g_sdk_lock);
-    rt_unwind_point();
     return got;
 }
 
@@ -1295,14 +1297,27 @@ static void sdk_sleep(Cpu *c, uint64_t ns) {
 // ExecuteAudioRendererRendering calls through the renderer object (whose vtable thunks add 0x70 for the system) before
 // it signals the event. The renderer's mutex (AudioRenderSystem +0x2d0, which Update, Start and Stop take) keeps
 // the game's RequestUpdate from changing voices while a frame is generated.
+static void sdk_audio_phase(KThread *thread, enum KernelAudioPhase phase) {
+    if (thread) __atomic_store_n(&thread->audio_phase, phase, __ATOMIC_RELAXED);
+}
+
 static void sdk_render_thread(Cpu *c) {
+    KThread *profile = landfall_load_profile_enabled() ? kernel_current_thread() : NULL;
+    const char *park = getenv("SAVAGEWIND_LANDFALL_AUDIO_RENDER_PARK");
+    bool park_pull = landfall_graphics_active() && park && !strcmp(park, "1");
+    const char *headroom = getenv("SAVAGEWIND_LANDFALL_AUDIO_EXTRA_BUFFER");
+    // Native display can run more guest work while the audio renderer is
+    // contending for CPU or its SDK mutex. Allow two additional device periods.
+    int device_periods = landfall_graphics_active() && headroom && !strcmp(headroom, "1") ? 4 : 2;
+    if (profile) LOG("[load-audio] render handle=%x\n", profile->handle);
+    sdk_audio_phase(profile, KERNEL_AUDIO_HOST);
     SdkRen *r = &g_sdkren;
     uint64_t exec = guest_sym("_ZN2nn5audio6server17AudioRenderSystem29ExecuteAudioRendererRenderingEv");
     uint64_t lock = guest_sym("_ZN2nn2os12SdkMutexType4LockEv");
     uint64_t unlock = guest_sym("_ZN2nn2os12SdkMutexType6UnlockEv");
     uint32_t N = r->samples ? r->samples : 240;
     if (!r->stream_ch) r->stream_ch = audio_output_channels(g_settings.audio_output);
-    int target = output_target(r->stream, r->rate, N, r->stream_ch);
+    int target = output_target(r->stream, r->rate, N, r->stream_ch, device_periods);
     uint64_t next = plat_now_ns(), frame_ns = (uint64_t)N * 1000000000ull / (r->rate ? r->rate : 48000);
     kernel_thread_off_cores();       // (the DSP's work: beside the game's cores, not waiting for one)
     plat_thread_realtime(frame_ns);  // (the host thread under it: ahead of the game's when the CPU is busy)
@@ -1320,12 +1335,22 @@ static void sdk_render_thread(Cpu *c) {
             r->stream_ch = want_ch;
             r->stream = output_open(r->rate, want_ch, NULL);
             if (r->stream) SDL_SetAudioStreamGetCallback(r->stream, sdk_stream_get, NULL);
-            target = output_target(r->stream, r->rate, N, want_ch);
+            target = output_target(r->stream, r->rate, N, want_ch, device_periods);
         }
         if (r->stream) {
             // Full: until the device takes some (one read per device period), or 2 frames' time in case the
             // device stops reading.
-            if (SDL_GetAudioStreamQueued(r->stream) >= target) { sdk_wait(&g_sdk_pull_cv, &r->pulled, 2 * frame_ns); continue; }
+            if (SDL_GetAudioStreamQueued(r->stream) >= target) {
+                sdk_audio_phase(profile, KERNEL_AUDIO_PULL);
+                if (park_pull) kernel_guest_host_wait_begin();
+                sdk_wait(&g_sdk_pull_cv, &r->pulled, 2 * frame_ns);
+                // sdk_wait has dropped g_sdk_lock. The exclusion must finish
+                // before this worker leaves the host wait and touches guest memory.
+                if (park_pull) kernel_guest_host_wait_end();
+                sdk_audio_phase(profile, KERNEL_AUDIO_HOST);
+                rt_unwind_point();
+                continue;
+            }
         } else {
             uint64_t now = plat_now_ns();
             if (now < next) { sdk_sleep(c, next - now); continue; }
@@ -1334,7 +1359,9 @@ static void sdk_render_thread(Cpu *c) {
         }
         uint64_t mutex = r->renderer + 0x70 + 0x2d0, t0 = plat_now_ns();
         c->x[0] = mutex;
+        sdk_audio_phase(profile, KERNEL_AUDIO_LOCK);
         guest_call(c, lock);
+        sdk_audio_phase(profile, KERNEL_AUDIO_RENDER);
         uint64_t t1 = plat_now_ns();
         r->out_n = 0;
         if (r->open) {
@@ -1342,7 +1369,9 @@ static void sdk_render_thread(Cpu *c) {
             guest_call(c, exec);
         }
         c->x[0] = mutex;
+        sdk_audio_phase(profile, KERNEL_AUDIO_UNLOCK);
         guest_call(c, unlock);
+        sdk_audio_phase(profile, KERNEL_AUDIO_HOST);
         uint64_t t2 = plat_now_ns();
         pthread_mutex_lock(&g_sdk_lock);
         r->signal = true;
@@ -1361,9 +1390,9 @@ static void sdk_render_thread(Cpu *c) {
         if (t1 - t0 > r->lock_max) r->lock_max = t1 - t0;
         for (uint32_t i = 0; i < ch * n; i++) r->peak = fmaxf(r->peak, fabsf(r->out[i]));
         if (ENV("SAVAGEWIND_AUDIO_LOG") && r->frames % 2000 == 0) {
-            LOG("[audren-sdk] %llu frames: render %.0f us (max %.0f), mutex wait max %.0f us, %u underruns, peak %.3f\n",
+            LOG("[audren-sdk] %llu frames: render %.0f us (max %.0f), mutex wait max %.0f us, %u underruns, peak %.3f mono=%llu\n",
                 (unsigned long long)r->frames, r->render_ns / 2000 / 1e3, r->render_max / 1e3, r->lock_max / 1e3,
-                atomic_exchange(&g_sdk_short, 0), r->peak);
+                atomic_exchange(&g_sdk_short, 0), r->peak, (unsigned long long)t2);
             r->render_ns = r->render_max = r->lock_max = 0;
             r->peak = 0;
         }
@@ -1373,6 +1402,7 @@ static void sdk_render_thread(Cpu *c) {
             if ((r->frames & 255) == 0) { wav_header(r->wav, r->wav_bytes, ch); fflush(r->wav); }
         }
     }
+    sdk_audio_phase(profile, KERNEL_AUDIO_NONE);
     r->threads--;
 }
 
@@ -1384,7 +1414,11 @@ static void sdk_event_thread(Cpu *c) {
     uint64_t sig = guest_sym("_ZN2nn2os17SignalSystemEventEPNS0_15SystemEventTypeE");
     kernel_thread_off_cores();
     while (r->open) {
-        if (!sdk_wait(&g_sdk_frame_cv, &r->signal, 50000000)) continue;
+        kernel_guest_host_wait_begin();
+        bool signaled = sdk_wait(&g_sdk_frame_cv, &r->signal, 50000000);
+        kernel_guest_host_wait_end();
+        rt_unwind_point();
+        if (!signaled) continue;
         c->x[0] = *(const uint64_t *)(uintptr_t)r->context;  // the event OpenAudioRenderer made (manual execution)
         guest_call(c, sig);
     }

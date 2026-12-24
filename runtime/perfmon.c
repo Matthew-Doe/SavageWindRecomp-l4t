@@ -472,6 +472,17 @@ static float cpu_temp_linux(const char **src) {
             }
         }
         if (d) closedir(d);
+        for (int i = 0; i < 32 && !path[0]; i++) {  // Tegra: only a thermal zone
+            char p[200], t[64] = {0};
+            snprintf(p, sizeof p, "/sys/class/thermal/thermal_zone%d/type", i);
+            FILE *f = fopen(p, "r");
+            if (!f) continue;
+            if (fgets(t, sizeof t, f) && !strncmp(t, "CPU-therm", 9)) {
+                snprintf(path, sizeof path, "/sys/class/thermal/thermal_zone%d/temp", i);
+                source = "CPU-therm";
+            }
+            fclose(f);
+        }
     }
     *src = source;
     if (!path[0]) return -1;
@@ -498,7 +509,7 @@ static bool devfreq_gpu_sample(PerfStats *s) {
             snprintf(p, sizeof p, "/sys/class/thermal/thermal_zone%d/type", i);
             FILE *f = fopen(p, "r");
             if (!f) continue;
-            if (fgets(t, sizeof t, f) && strstr(t, "gpu")) snprintf(tz, sizeof tz, "/sys/class/thermal/thermal_zone%d/temp", i);
+            if (fgets(t, sizeof t, f) && (strstr(t, "gpu") || strstr(t, "GPU"))) snprintf(tz, sizeof tz, "/sys/class/thermal/thermal_zone%d/temp", i);
             fclose(f);
         }
     }
@@ -513,6 +524,10 @@ static bool devfreq_gpu_sample(PerfStats *s) {
         int load = -1;
         if (fscanf(f, "%d", &load) == 1 && load >= 0) s->gpu_pct = (float)load;
         fclose(f);
+    } else {  // Tegra: on the device itself, in tenths of a percent
+        snprintf(p, sizeof p, "%s/device/load", dev);
+        float load = read_float_file(p);
+        if (load >= 0) s->gpu_pct = load / 10;
     }
     snprintf(p, sizeof p, "%s/cur_freq", dev);
     float hz = read_float_file(p);

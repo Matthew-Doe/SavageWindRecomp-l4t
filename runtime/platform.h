@@ -27,6 +27,14 @@ void plat_decommit(uint64_t addr, uint64_t size);
 // The first run of committed memory at or after addr and before end: *a .. *e (false: none). For reading the game's
 // memory from a thread of ours without committing what the game never touched (runtime/rupees.c).
 bool plat_committed_range(uint64_t addr, uint64_t end, uint64_t *a, uint64_t *e);
+#ifdef __linux__
+// Tell the host's scheduler which threads matter: raise the important ones, or where that is refused (or !may_raise)
+// lower the others. False: this thread's priority was not changed.
+bool plat_thread_important(int tid, bool important, bool may_raise);
+// Move the loaded code segment that holds `inside` to 2 MiB pages, except its unaligned ends, or only its first `limit`
+// bytes (0: all of it). Nothing may run in it meanwhile. Returns the bytes moved, 0 with the segment left as it was.
+size_t plat_huge_code(const void *inside, size_t limit);
+#endif
 // In-place reboot: every page of [lo, hi) back to zero (and unbacked), the window still claimed.
 bool plat_reset_guest(uint64_t lo, uint64_t hi);
 // Vulkan sparse guest-heap backing: report committed 64 KiB pages in a reserved guest range.

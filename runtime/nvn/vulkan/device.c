@@ -33,6 +33,7 @@
 #include "shaders.h"
 #include "vram.h"
 #include "record.h"
+#include "landfall_probe.h"
 #include "vk13.h"
 #include "fsr_api.h"
 #include "xess.h"
@@ -106,6 +107,7 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBi
 
 // SAVAGEWIND_VK_VALIDATION=1: Khronos validation layer (MSYS2 package vulkan-validation-layers)
 static void create_instance(void) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
 #ifdef __APPLE__
     // MoltenVK: let Metal compile shaders with all its threads (macOS 13.3+). Every new pipeline is a whole Metal
     // compile there (no graphics pipeline libraries), its draws skipped until it's done: first-seen materials showed up
@@ -1686,6 +1688,7 @@ static bool pc_write(VkPipelineCache c, const char *name, size_t *size, bool wai
     }
     free(buf);
     *size = sz;
+    if (ok) sw_graphics_count_cache_write();
     return ok;
 }
 
@@ -2148,7 +2151,7 @@ static bool hdr_pipeline(VkFormat fmt) {
                                            .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
                                            .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms,
                                            .pColorBlendState = &cb, .pDynamicState = &ds, .layout = hdr_layout};
-        if (vkCreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &gi, NULL, &hdr_pipe) != VK_SUCCESS) hdr_pipe = VK_NULL_HANDLE;
+        if (vk_create_graphics_pipelines(VK_NULL_HANDLE, 1, &gi, &hdr_pipe) != VK_SUCCESS) hdr_pipe = VK_NULL_HANDLE;
     }
     if (vs) vkDestroyShaderModule(g_vk.dev, vs, NULL);
     if (fs) vkDestroyShaderModule(g_vk.dev, fs, NULL);
@@ -3021,7 +3024,7 @@ static VkPipeline hdr_fullscreen_pipe(const char *fs, bool blend) {
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &dss,
                                        .pColorBlendState = &cb, .pDynamicState = &ds, .layout = layout};
     VkPipeline p = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &gi, NULL, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    if (vk_create_graphics_pipelines(VK_NULL_HANDLE, 1, &gi, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
     vkDestroyShaderModule(g_vk.dev, vs, NULL);
     vkDestroyShaderModule(g_vk.dev, fm, NULL);
     return p;
@@ -3405,6 +3408,7 @@ const float *vk_shot_crop(void) { return g_shot_crop; }
 
 void backend_present(NvnTexture *t);
 void backend_represent(void) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     if (g_last_presented) backend_present(g_last_presented);
     else SDL_Delay(16);
 }
@@ -3612,6 +3616,7 @@ void ui_window_show(void) {
 
 // (runtime/main.c, before each boot; the main thread) the picture up, and the window shown with it
 void boot_splash_start(void) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     if (!window) return;  // (made later, in ui_run: Linux and macOS)
     if (!getenv("SAVAGEWIND_HIDDEN") && !getenv("SAVAGEWIND_NO_BOOT_SPLASH") && g_settings.boot_picture) {
         gpu_lock();
@@ -4270,6 +4275,7 @@ static void quit_log(void) {
 }
 
 void ui_window_init(void) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     if (window) return;
     atexit(quick_exit_handler);
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
@@ -4343,6 +4349,7 @@ SDL_Window *ui_window(void) { return window; }
 
 // (runtime/main.c: a start straight into the game) the window made hidden, shown with the boot picture's first frame
 void ui_window_init_hidden(void) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     if (!window) window_hidden = true;
     ui_window_init();
 }
@@ -4351,6 +4358,7 @@ void ui_window_init_hidden(void) {
 // a display to make it on. The precompile translates for it (exec.c vk_translator_setup: the global memory switches)
 // and builds its pipelines on it, and its status is read against it. false: no display (the device stays unmade).
 bool ui_window_init_cli(void) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     if (window) return true;
     if (!SDL_Init(SDL_INIT_VIDEO)) return false;
     ui_window_init_hidden();
@@ -4358,16 +4366,19 @@ bool ui_window_init_cli(void) {
 }
 
 void vk_wait_ready(void) {  // (a guest thread: the window and device are the main thread's, ui_run)
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     while (!atomic_load(&ui_ready)) SDL_Delay(1);
 }
 
 void backend_init(void) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     vk_wait_ready();
     LOG("[vk] %s, swapchain %ux%u\n", g_vk.props.deviceName, g_vk.sc_extent.width, g_vk.sc_extent.height);
 }
 
 // ---- in-place reboot (runtime/main.c teardown; main thread, guest threads stopped)
 void backend_reset(void) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     if (!g_vk.dev) return;
     vk_present_idle();
     rec_drain();
@@ -4378,8 +4389,11 @@ void backend_reset(void) {
     vk_exec_reset();
     g_last_presented = NULL;
 }
-void backend_guest_memory_reset(void) {}  // (exec.c: the next SetHeapSize maps the heap again, or it is imported on first use)
+void backend_guest_memory_reset(void) {  // (exec.c: the next SetHeapSize maps the heap again, or it is imported on first use)
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
+}
 void backend_clear_window(void) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     static const float black[4] = {0, 0, 0, 1};
     if (g_vk.dev && vk_frame_begin(black)) vk_frame_end(NULL);
 }
@@ -4410,6 +4424,7 @@ static void window_event_log(const SDL_Event *e) {
 }
 
 int ui_run(void) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     ui_window_init();
     ui_window_show();  // (made hidden for a boot picture that couldn't be shown)
     input_focus_update(window);
@@ -4458,9 +4473,13 @@ int ui_run(void) {
 }
 
 // (game threads present while others submit; the window loop re-presents)
-void backend_present(NvnTexture *t) { backend_present_frame(t, 0); }
+void backend_present(NvnTexture *t) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
+    backend_present_frame(t, 0);
+}
 // (frame: NVIDIA Reflex's id of the game's frame, reflex.c; 0: none)
 void backend_present_frame(NvnTexture *t, uint64_t frame) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     gpu_lock();
     present_locked(t, frame);
     gpu_unlock();
@@ -4484,22 +4503,26 @@ static void pipe_create_leave(void) {
 }
 
 VkResult vk_create_graphics_pipelines(VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, VkPipeline *out) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     bool shared = (g_vk.cache_lock && cache) || g_vk.render_lock;
     if (shared) pthread_rwlock_rdlock(&cache_use);
     if (g_vk.pipeline_limit) pipe_create_enter();
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, cache, n, ci, NULL, out);
     if (g_vk.pipeline_limit) pipe_create_leave();
     if (shared) pthread_rwlock_unlock(&cache_use);
+    if (r == VK_SUCCESS && out) sw_graphics_count_pipelines(n);
     return r;
 }
 
 VkResult vk_create_compute_pipelines(VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *ci, VkPipeline *out) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     bool shared = (g_vk.cache_lock && cache) || g_vk.render_lock;
     if (shared) pthread_rwlock_rdlock(&cache_use);
     if (g_vk.pipeline_limit) pipe_create_enter();
     VkResult r = vkCreateComputePipelines(g_vk.dev, cache, n, ci, NULL, out);
     if (g_vk.pipeline_limit) pipe_create_leave();
     if (shared) pthread_rwlock_unlock(&cache_use);
+    if (r == VK_SUCCESS && out) sw_graphics_count_pipelines(n);
     return r;
 }
 

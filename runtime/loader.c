@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "landfall_probe.h"
 #include "codemods.h"
 #include "game_versions.h"
 #include "gamelib.h"
@@ -162,6 +163,14 @@ static uint64_t resolve(Module *m, uint32_t symidx) {
     Elf64Sym *s = sym(m, symidx);
     const char *name = symname(m, s);
     if (s->shndx) return m->base + s->value;
+    // Relocation precedes dispatch_init. Bind imports to the SDK itself,
+    // including bootstrap, GetProcAddress and nn::vi, before host stubs.
+    if (landfall_graphics_active() && (!strncmp(name, "nvn", 3) || !strncmp(name, "_ZN2nn2vi", 9))) {
+        uint64_t sdk = loader_find_symbol_in("sdk", name);
+        LOG("[landfall] SDK import %s -> %llx\n", name, sdk);
+        if (!sdk) landfall_stop("missing SDK import");
+        return sdk;
+    }
     HostFn impl = hle_lookup_impl(name);
     if (impl) return hle_register(name, impl);  // host implementation wins over the guest SDK's
     uint64_t a = loader_find_symbol(name);

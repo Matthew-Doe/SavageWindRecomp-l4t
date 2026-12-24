@@ -1,4 +1,4 @@
-// NVN entry points: every NVN function is looked up by name and bound to a host stub.
+// Reference backend only. The device probe binds imports directly in loader.c.
 #include <stdlib.h>
 #include <string.h>
 

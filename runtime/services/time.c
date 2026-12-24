@@ -59,7 +59,11 @@ static void steady_clock(Service *s, IpcReq *req, IpcResp *resp) {
 static void to_calendar(int64_t t, IpcResp *resp, int utc) {
     time_t tt = (time_t)t;
     struct tm tm;
-    if (utc) gmtime_r(&tt, &tm); else localtime_r(&tt, &tm);
+    if ((int64_t)tt != t || !(utc ? gmtime_r(&tt, &tm) : localtime_r(&tt, &tm)) ||
+        tm.tm_year < INT16_MIN - 1900 || tm.tm_year > INT16_MAX - 1900) {
+        resp->result = MAKE_RESULT(116, 201);  // TimeService ResultOverflow
+        return;
+    }
     uint8_t *o = resp->data;
     *(uint16_t *)o = (uint16_t)(tm.tm_year + 1900);
     o[2] = (uint8_t)(tm.tm_mon + 1); o[3] = (uint8_t)tm.tm_mday;
@@ -73,7 +77,8 @@ static void to_calendar(int64_t t, IpcResp *resp, int utc) {
     memcpy(o + 16, utc ? "UTC" : "LCL", 4);
 #else
     long gmtoff = tm.tm_gmtoff;
-    memcpy(o + 16, utc ? "UTC" : tm.tm_zone, 4);
+    const char *zone = utc ? "UTC" : tm.tm_zone;
+    if (zone) memcpy(o + 16, zone, strnlen(zone, 7));
 #endif
     *(uint32_t *)(o + 24) = (uint32_t)tm.tm_isdst;
     *(int32_t *)(o + 28) = utc ? 0 : (int32_t)gmtoff;

@@ -16,7 +16,7 @@ Further: a call from a Cpu without a thread, an override at an odd address (it m
 for the even address below it), and four host threads calling at once (their tables are their own).
 
     tools/test_dispatch_cache.py [--source runtime/dispatch.c]
-    tools/test_dispatch_cache.py --self-check    (breaks the code in eight ways; each must be caught)
+    tools/test_dispatch_cache.py --self-check    (breaks the code in eleven ways; each must be caught)
 """
 import argparse
 import os
@@ -66,6 +66,12 @@ __attribute__((section("hle_impls"), used)) static const HleImpl hle_section_anc
 // ---- stand-ins for the rest of the runtime ----
 CoreBestWait g_core_best_wait[4];
 volatile int g_rt_unwind;
+int g_guest_pause;  // Landfall asks the guest to pause at its next host call
+bool landfall_probe = true, landfall_device_probe;
+enum sw_graphics_mode sw_graphics_mode(void) { return SW_GRAPHICS_LANDFALL; }
+bool sw_graphics_is_landfall(void) { return true; }
+void landfall_forbidden_call(enum LandfallCall kind, const char *name) { (void)kind, (void)name; abort(); }
+GuestFn landfall_observe(uint64_t pc, GuestFn fn) { (void)pc; return fn; }
 static __thread char ev[16];
 static __thread int nev;
 static __thread void *tl_last;
@@ -74,10 +80,11 @@ void rt_unwind_point(void) { evlog('U'); }
 GuestFn codemods_resolve(uint64_t pc) { (void)pc; return NULL; }  // (no code mods here)
 bool codemods_get(int i, const char **name, const char **nso, const GameLibModule **m) { (void)i, (void)name, (void)nso, (void)m; return false; }
 void kernel_preempt(KThread *t) { evlog('P'); g_core_best_wait[t->core_held].v = 1000; }
-static uint32_t nmod = 1;
-static uint64_t gcount = NGUEST;
-static uint64_t gaddr[NGUEST];
-static GameLibModule gmod;
+static uint32_t nmod = 2;
+static uint64_t gcount = NGUEST, scount;
+static uint64_t gaddr[NGUEST], saddr[NGUEST];
+static GuestFn sfns[NGUEST];
+static GameLibModule gmod[2];  // the second repeats some addresses of the first, whose functions must win
 static GameLibTables gtab;
 const GameLibTables *gamelib_tables(void) { return &gtab; }
 
@@ -109,7 +116,7 @@ static void *expected(uint64_t pc, int *is_hle, int *unimpl_slot) {
 }
 
 typedef struct { KThread *t; Cpu *c; } Rig;
-static long checked, pre_seen, unwind_seen;
+static long checked, pre_seen, unwind_seen, pause_seen;
 
 // One call through rt_dispatch with the oracle. fast: the flag as it stands now.
 static void call_checked(Rig *r, uint64_t pc, int fast, int unwinding) {
@@ -140,7 +147,7 @@ static void call_checked(Rig *r, uint64_t pc, int fast, int unwinding) {
     snprintf(exp_b, sizeof exp_b, "%s", want_p ? "P" : "");                       // a hit of the new body needs not
     int ok;
     if (!is_hle || !t || !fast) ok = !strcmp(ev, exp_a);
-    else if (unwinding) ok = !strcmp(ev, exp_a);                                  // while rebooting it must
+    else if (unwinding || g_guest_pause) ok = !strcmp(ev, exp_a);                 // while rebooting or pausing it must
     else ok = !strcmp(ev, exp_a) || !strcmp(ev, exp_b);
     if (!ok) {
         fprintf(stderr, "pc %llx: events \"%s\", expected \"%s\" (hle=%d fast=%d unwinding=%d thread=%d)\n",
@@ -148,6 +155,7 @@ static void call_checked(Rig *r, uint64_t pc, int fast, int unwinding) {
         exit(1);
     }
     if (is_hle && unwinding) unwind_seen++;
+    if (is_hle && g_guest_pause && !unwinding && fast && t) pause_seen++;
 }
 
 static void check_table(KThread *t) {
@@ -211,9 +219,17 @@ int main(int argc, char **argv) {
     // (an address 0x4000 above another shares its slot; the sequence above is strictly increasing)
     static uint64_t lo_addr[1];
     lo_addr[0] = gaddr[0];
-    gmod.addrs = gaddr; gmod.fns = gfs; gmod.count = &gcount;
-    gtab.modules = &gmod; gtab.nmodules = &nmod;
+    gmod[0].addrs = gaddr; gmod[0].fns = gfs; gmod[0].count = &gcount;
+    for (int i = 0; i < NGUEST; i += 7) { saddr[scount] = gaddr[i]; sfns[scount++] = gfs[(i + 1) % NGUEST]; }
+    gmod[1].addrs = saddr; gmod[1].fns = sfns; gmod[1].count = &scount;
+    gtab.modules = gmod; gtab.nmodules = &nmod;
     dispatch_init();
+    // The hash answers as the search does, for every address around the functions and far from them.
+    dispatch_init();  // (again: a reboot in place)
+    if (!fn_hash) { fprintf(stderr, "no function hash\n"); return 1; }
+    for (uint64_t p = 0; p < gaddr[NGUEST - 1] + 64; p += p < gaddr[0] - 64 ? 0x1001 : 1)
+        if (dispatch_lookup(p) != dispatch_search(p)) { fprintf(stderr, "lookup of %llx differs\n", (unsigned long long)p); return 1; }
+    if (dispatch_lookup(UINT64_MAX) || dispatch_lookup(gaddr[0]) != gfs[0]) { fprintf(stderr, "lookup is wrong at the ends\n"); return 1; }
     for (int i = 0; i < NHLE; i++) {
         char name[32]; snprintf(name, sizeof name, "impl%d", i);
         hle_pc[i] = hle_register(name, hfs[i]);
@@ -252,6 +268,7 @@ int main(int argc, char **argv) {
     for (long i = 0; i < calls; i++) {
         if (i % 97 == 0) { fast = (rnd() % 5) != 0; g_opt_dispatch_fast = fast; }
         if (i % 61 == 0) { unwinding = (rnd() % 3) == 0; g_rt_unwind = unwinding; }
+        if (i % 53 == 0) g_guest_pause = (rnd() % 3) == 0;
         if (i % 5 == 0) shuffle_core_waiters();
         Rig *r = &rigs[rnd() % 4];
         // the odd override and the function below it, back to back (a cached odd address would answer for both)
@@ -264,7 +281,8 @@ int main(int argc, char **argv) {
     int used = 0;
     for (int k = 0; k < 3; k++) used += rigs[k].t->dcache != NULL;
     if (used != 3) { fprintf(stderr, "only %d of 3 threads used a table with the flag on\n", used); return 1; }
-    if (!pre_seen || !unwind_seen) { fprintf(stderr, "the run never preempted (%ld) or unwound at a host call (%ld)\n", pre_seen, unwind_seen); return 1; }
+    if (!pre_seen || !unwind_seen || !pause_seen) { fprintf(stderr, "the run never preempted (%ld), unwound (%ld) or paused (%ld) at a host call\n", pre_seen, unwind_seen, pause_seen); return 1; }
+    g_guest_pause = 0;
 
     // phase 3: four host threads call at once with the flag on (and off in between); each has its own table
     g_rt_unwind = 0;
@@ -292,7 +310,7 @@ int main(int argc, char **argv) {
 }
 '''
 
-UNREACHED = ['fs_damaged_note', 'control_mem_peek', 'fs_recent_files', 'kernel_current_cpu', 'kernel_current_thread_handle',
+UNREACHED = ['fs_damaged_note', 'control_mem_peek', 'fs_recent_files', 'kernel_current_cpu', 'kernel_guest_pause_point', 'kernel_current_thread_handle',
              'kernel_log_guest_chain', 'loader_find_symbol', 'loader_symbol_at', 'plat_commit',
              'plat_crash_handler_install', 'plat_fatal_notice', 'plat_now_ns', 'plat_print_backtrace', 'plat_protect',
              'plat_symbol']
@@ -303,7 +321,10 @@ ENVS = [
 ]
 
 MUTANTS = [
-    ('the hit of a host entry ignores the unwind flag', ' && !g_rt_unwind) __attribute__', ') __attribute__'),
+    ('a later module takes over an address', 'if (!h[i].addr) h[i] = (FnSlot)', 'h[i] = (FnSlot)'),
+    ('the hash gives up at its first other function', '        if (!h[i].addr) return NULL;\n    }', '        return NULL;\n    }'),
+    ('the hit of a host entry ignores the unwind flag', ' && !g_rt_unwind && !kernel_pause_requested()) __attribute__', ' && !kernel_pause_requested()) __attribute__'),
+    ('the hit of a host entry ignores a pause request', ' && !g_rt_unwind && !kernel_pause_requested()) __attribute__', ' && !g_rt_unwind) __attribute__'),
     ('an unimplemented stub is cached', 'kind <= 1 && !(pc & 1)', 'kind <= 2 && !(pc & 1)'),
     ('host entries are not tagged', 'e->addr = kind ? pc | 1 : pc;', 'e->addr = pc;'),
     ('an odd address is cached', 'kind <= 1 && !(pc & 1)', 'kind <= 1'),

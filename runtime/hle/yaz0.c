@@ -16,8 +16,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../landfall_probe.h"
 #include "../cpu.h"
 #include "../rt.h"
+#include "../perfcount.h"
+#include "../platform.h"
 
 static int yaz0_mode(void) {
     static int m = -1;
@@ -143,8 +146,15 @@ int rt_yaz0(Cpu *c) {
     if (!mode || s[0x1a] || !len) return 0;
     uint64_t d; memcpy(&d, s, 8);
     if (mode != 2) {
+        static _Thread_local int profile = -1;
+        if (profile < 0) profile = landfall_load_profile_enabled();
+        uint64_t start = profile ? plat_now_ns() : 0;
         bool stored;
         c->x[0] = yaz0_run(s, (uint8_t *)(uintptr_t)d, src, len, &stored);
+        if (profile) {
+            perfcount_add(PC_YAZ0_NS, plat_now_ns() - start);
+            perfcount_add(PC_YAZ0_BYTES, len);
+        }
         return 1;
     }
     // check mode: on a copy of the state and of the output (and the 4 KB before it, which copies read)

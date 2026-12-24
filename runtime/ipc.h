@@ -53,6 +53,8 @@ typedef struct {
     Domain *domain;  // shared by clones of a domain session
 } KSession;
 
+bool ipc_domain_service_is(const KSession *session, uint32_t id, const char *name);
+
 // payload helpers
 #define IN(type, off) (*(const type *)(req->data + (off)))
 #define OUT(type, off) (*(type *)(resp->data + (off)))
@@ -71,6 +73,8 @@ static inline IpcBuf *in_buf(IpcReq *req, int i) {
 }
 
 Service *service_new(const char *name, ServiceHandler h, void *state);
+bool service_registered(const char *name);  // named service exists in the registry
+bool service_implemented(const Service *s);  // live service has an HLE handler
 Service *service_lookup(const char *name);  // from the registry (services/*.c)
 void ipc_return_object(IpcResp *resp, Service *s);
 

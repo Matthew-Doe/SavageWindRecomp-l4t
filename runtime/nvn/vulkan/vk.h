@@ -18,6 +18,7 @@
 
 #include "../nvn.h"
 #include "../maxwell/shader.h"
+#include "../../graphics_mode.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -82,6 +83,30 @@ typedef struct {
     VkImageView sc_views[8];
 } VkG;
 extern VkG g_vk;
+// Count every successful Vulkan resource creation. Wrapping the create entry
+// points keeps the count off the hot path and covers C and C++ callers alike.
+static inline VkResult sw_vk_created(VkResult r) {
+    if (r == VK_SUCCESS) sw_graphics_count_vulkan_resource();
+    return r;
+}
+#define vkCreateInstance(...) sw_vk_created((vkCreateInstance)(__VA_ARGS__))
+#define vkCreateDevice(...) sw_vk_created((vkCreateDevice)(__VA_ARGS__))
+#define vkCreateSwapchainKHR(...) sw_vk_created((vkCreateSwapchainKHR)(__VA_ARGS__))
+#define vkCreateBuffer(...) sw_vk_created((vkCreateBuffer)(__VA_ARGS__))
+#define vkCreateImage(...) sw_vk_created((vkCreateImage)(__VA_ARGS__))
+#define vkCreateImageView(...) sw_vk_created((vkCreateImageView)(__VA_ARGS__))
+#define vkCreateSampler(...) sw_vk_created((vkCreateSampler)(__VA_ARGS__))
+#define vkCreateShaderModule(...) sw_vk_created((vkCreateShaderModule)(__VA_ARGS__))
+#define vkCreateDescriptorSetLayout(...) sw_vk_created((vkCreateDescriptorSetLayout)(__VA_ARGS__))
+#define vkCreateDescriptorPool(...) sw_vk_created((vkCreateDescriptorPool)(__VA_ARGS__))
+#define vkCreatePipelineLayout(...) sw_vk_created((vkCreatePipelineLayout)(__VA_ARGS__))
+#define vkCreateQueryPool(...) sw_vk_created((vkCreateQueryPool)(__VA_ARGS__))
+#define vkCreateSemaphore(...) sw_vk_created((vkCreateSemaphore)(__VA_ARGS__))
+#define vkCreatePipelineCache(...) sw_vk_created((vkCreatePipelineCache)(__VA_ARGS__))
+#define vkCreateFence(...) sw_vk_created((vkCreateFence)(__VA_ARGS__))
+#define vkCreateCommandPool(...) sw_vk_created((vkCreateCommandPool)(__VA_ARGS__))
+#define vmaCreateImage(...) sw_vk_created((vmaCreateImage)(__VA_ARGS__))
+#define vmaCreateBuffer(...) sw_vk_created((vmaCreateBuffer)(__VA_ARGS__))
 // vkCreateGraphicsPipelines / vkCreateComputePipelines on g_vk.dev, at most g_vk.pipeline_limit calls at once (device.c)
 VkResult vk_create_graphics_pipelines(VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, VkPipeline *out);
 VkResult vk_create_compute_pipelines(VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *ci, VkPipeline *out);

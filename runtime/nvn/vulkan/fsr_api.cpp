@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "../../rt.h"
+#include "../../graphics_mode.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -196,6 +197,7 @@ static bool own_make(const Fsr3Dispatch *d, VkFormat format, uint32_t w, uint32_
     ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (vkCreateImage(d->dev, &ci, nullptr, &o->image) != VK_SUCCESS) return false;
+    sw_graphics_count_vulkan_resource();
     VkMemoryRequirements mr;
     vkGetImageMemoryRequirements(d->dev, o->image, &mr);
     VkPhysicalDeviceMemoryProperties mp;

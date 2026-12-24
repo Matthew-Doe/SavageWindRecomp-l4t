@@ -19,6 +19,8 @@ enum {
     PC_FILE_READS,     // guest file and RomFS reads (services/fs.c)
     PC_FILE_BYTES,
     PC_FILE_NS,
+    PC_YAZ0_NS,        // native streaming decode time during a load profile
+    PC_YAZ0_BYTES,
     PC_VALLOC_NS,      // vkAllocateMemory on the game's threads (vulkan/vram.c)
     PC_PRESENT_NS,     // the back end's present (acquire, blit, present: vulkan/device.c -> exec.c vk_prof_frame)
     PC_COUNT

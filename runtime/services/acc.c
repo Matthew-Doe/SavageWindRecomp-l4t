@@ -49,7 +49,7 @@ SERVICE("acc:u0", acc_u0) {
     case 4: case 51: memcpy(resp->data, g_user_id, 16); resp_size(resp, 16); break;  // GetLastOpenedUser
     case 5: ipc_return_object(resp, service_new("IProfile", profile, NULL)); break;
     case 50: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;
-    case 100: case 140: break;  // InitializeApplicationInfo
+    case 100: case 140: case 160: break;  // InitializeApplicationInfo
     case 101: ipc_return_object(resp, service_new("IManagerForApplication", manager, NULL)); break;
     case 150: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;  // IsUserAccountSwitchLocked
     default: LOG("[acc] acc:u0 cmd %u (ok)\n", req->cmd); resp_size(resp, 0x10);

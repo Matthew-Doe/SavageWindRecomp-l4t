@@ -4,6 +4,10 @@
 // BOTW, controller by position, Switch A = east). Keyboard bindings can name mouse buttons; the mouse's motion turns
 // the camera (the right stick) while the cursor is held in the window, or tilts the controller while the tilt key is
 // held (motion controls: runtime/hle/motion.c, which also takes the controller's gyroscope and accelerometer).
+#ifdef SW_LANDFALL_BUILD
+#include "../landfall_input.h"
+#include "../landfall_probe.h"
+#endif
 #include <SDL3/SDL.h>
 #include <ctype.h>
 #include <math.h>
@@ -1433,6 +1437,9 @@ static void fill_state(Cpu *c) {
     uint8_t *s = (uint8_t *)(uintptr_t)c->x[0];
     uint32_t id = *(uint32_t *)(uintptr_t)c->x[1];
     memset(s, 0, 0x28);
+#ifdef SW_LANDFALL_BUILD
+    if (landfall_graphics_active()) return;
+#endif
     *(int64_t *)s = ++sampling;
     static int nlog;
     if (nlog < 6 && (sampling % 600) == 1) { nlog++; LOG("[input] GetNpadState id %#x lr %llx\n", id, (unsigned long long)c->x[30]); }
@@ -1549,7 +1556,17 @@ static void fill_state(Cpu *c) {
     *(uint32_t *)(s + 32) = 1;  // IsConnected
 }
 
-HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", hid_state_fullkey) { fill_state(c); }
+HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", hid_state_fullkey) {
+#ifdef SW_LANDFALL_BUILD
+    if (landfall_graphics_active()) {
+        void *out = (void *)(uintptr_t)c->x[0];
+        uint32_t id = *(const uint32_t *)(uintptr_t)c->x[1];
+        if (!landfall_input_read(id, out, 1)) memset(out, 0, 0x28);
+        return;
+    }
+#endif
+    fill_state(c);
+}
 HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", hid_state_dual) { fill_state(c); }
 HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", hid_state_left) { fill_state(c); }
 HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", hid_state_handheld) { fill_state(c); }
@@ -1561,6 +1578,9 @@ HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", hid_state_righ
 static void fill_states(Cpu *c) {
     uint8_t *out = (uint8_t *)(uintptr_t)c->x[0];
     int count = (int)c->x[1];
+#ifdef SW_LANDFALL_BUILD
+    if (landfall_graphics_active()) { c->x[0] = 0; return; }
+#endif
     uint64_t id_ptr = c->x[2];
     if (!out || count <= 0) { c->x[0] = 0; return; }
     uint64_t saved = c->x[1];
@@ -1574,7 +1594,18 @@ static void fill_states(Cpu *c) {
     }
     c->x[0] = (uint64_t)count;
 }
-HLE_FUNC("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj", hid_states_fullkey) { fill_states(c); }
+HLE_FUNC("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj", hid_states_fullkey) {
+#ifdef SW_LANDFALL_BUILD
+    if (landfall_graphics_active()) {
+        void *out = (void *)(uintptr_t)c->x[0];
+        int count = (int)c->x[1];
+        uint32_t id = *(const uint32_t *)(uintptr_t)c->x[2];
+        c->x[0] = out && count > 0 ? landfall_input_read(id, out, count) : 0;
+        return;
+    }
+#endif
+    fill_states(c);
+}
 HLE_FUNC("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj", hid_states_dual) { fill_states(c); }
 HLE_FUNC("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", hid_states_left) { fill_states(c); }
 HLE_FUNC("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj", hid_states_handheld) { fill_states(c); }
@@ -1583,6 +1614,12 @@ HLE_FUNC("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", hid_states_r
 // FullKey for player 1 only (we report docked mode, where Handheld is unavailable)
 HLE_FUNC("_ZN2nn3hid15GetNpadStyleSetERKj", hid_style_set) {
     uint32_t id = *(uint32_t *)(uintptr_t)c->x[0];
+#ifdef SW_LANDFALL_BUILD
+    if (landfall_graphics_active()) {
+        c->x[0] = landfall_input_style(id);
+        return;
+    }
+#endif
     static int nlog;
     if (nlog++ < 4) LOG("[input] GetNpadStyleSet id %#x\n", id);
     c->x[0] = id == 0 ? 1 : 0;  // docked: no handheld controller

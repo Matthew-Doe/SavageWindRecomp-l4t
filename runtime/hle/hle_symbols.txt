@@ -1,3 +1,5 @@
 # Guest functions replaced by host ones (hle_<name> in the runtime), in every module but main.
 # musl longjmp: returns into the middle of a function (runtime/hle/setjmp.c)
 longjmp
+# CPU writes to GPU-visible memory (runtime/hle/cache.c)
+_ZN2nn2os14FlushDataCacheEPKvm

@@ -39,6 +39,11 @@ class FlagError(Exception):
     pass
 
 
+def cond_var(i, cond):
+    """The C variable holding condition cond (as in COND_xx) after the assembly batch at instruction i."""
+    return f'q{i}_{cond}'
+
+
 def effect(code):
     """(reads flags, kind of the flags written or None) of one instruction's C."""
     reads = bool(COND.search(code) or CARRY_USE.search(code) or CARRY_DEF.search(code) or NZ_USE.search(code))
@@ -66,6 +71,8 @@ class Plan:
         self.entry_read = False     # they reach a read, not only an exit
         self.after_call = 0         # reads that can see flags a callee left (see the module docstring)
         self.used = False
+        self.reach = []             # definitions whose flags instruction i can see
+        self.direct = [None] * n    # the batch whose condition outputs i's conditions are (asm_outputs)
 
     def decl(self):
         """Declaration of F at the top of the function."""
@@ -80,11 +87,35 @@ class Plan:
         """Statement loading F.nz from c->nzcv after call or patch site i ('' when nothing reads it)."""
         return ' F.nz = c->nzcv;' if self.load[i] else ''
 
+    def asm_outputs(self, codes, batches):
+        """{index: conditions, or None} of the assembly batches that write the flags (batches: their indices): the
+        conditions to take from the batch as outputs of its own (a compare and its branch then need no packed flags
+        in between), or None where something needs the packed form. codes: each instruction's C, for its readers."""
+        conds, packed, readers = {d: set() for d in batches}, set(), []
+        for i, reach in enumerate(self.reach):
+            if self.exit[i]:
+                packed |= reach
+            if self.reader[i]:
+                rest = COND.sub('', codes[i])
+                d = next(iter(reach)) if len(reach) == 1 else None
+                if d in conds and not (NZ_USE.search(rest) or CARRY_USE.search(rest) or CARRY_DEF.search(rest)):
+                    conds[d].update(COND.findall(codes[i]))
+                    readers.append((i, d))
+                else:
+                    packed |= reach
+        out = {d: None if d in packed or len(c) > 2 else sorted(c) for d, c in conds.items()}
+        for i, d in readers:
+            if out[d] is not None:
+                self.direct[i] = d
+        return out
+
     def rewrite(self, i, code):
         """code of instruction i with its flag reads and writes on F."""
         rk = self.reader[i]
         _, dk = effect(code)
-        if rk:
+        if self.direct[i] is not None:
+            code = COND.sub(lambda m: cond_var(self.direct[i], m.group(1)), code)
+        elif rk:
             code = COND.sub(lambda m: f'fc_{rk}(&F, CC_{m.group(1)})', code)
             code = CARRY_DEF.sub(lambda m: f'{m.group(1)}{m.group(2)}f(&F, fc_{rk}(&F, CC_CS), ', code)
             code = CARRY_USE.sub(lambda m: f'{m.group(1)}{m.group(2)}f(fc_{rk}(&F, CC_CS), ', code)
@@ -117,7 +148,7 @@ def plan(effects, succ, mems, exits):
     if not any(r or k for r, k in effects):
         return p
     p.used = True
-    reach = [set() for _ in range(n)]
+    reach = p.reach = [set() for _ in range(n)]
     reach[0].add(ENTRY)
     work = [0]
     while work:

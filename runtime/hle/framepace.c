@@ -47,6 +47,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../landfall_probe.h"
+#include "../perfcount.h"
 #include "../game_sites.h"
 #include "../hle.h"
 #include "../kernel.h"
@@ -862,10 +864,13 @@ uint64_t framepace_script_frame(uint64_t presented) {
 // (1000 a wheel): ksys::world::Manager [world_mgr] (+0x5c0 count, +0x5c8 its managers; [0] = TimeMgr, the time at
 // +0xb8); uking::act::PlayerInfo [player_info] (+0x88 Link's position, +0xa4 the stamina).
 static void clock_probe(uint64_t vfr) {
-    static int every = -1;
+    static int every = -1, load_profile;
     static uint64_t t0, next, frames;
     static double game;
-    if (every < 0) every = env_int("SAVAGEWIND_CLOCK_PROBE", 0);
+    if (every < 0) {
+        every = env_int("SAVAGEWIND_CLOCK_PROBE", 0);
+        load_profile = landfall_load_profile_enabled();
+    }
     if (every <= 0) return;
     frames++;
     game += VF(float, vfr, 0x98);  // (core 0's delta frame of the frame that just ended)
@@ -888,6 +893,15 @@ static void clock_probe(uint64_t vfr) {
     LOG("[clock] t %.3f frames %llu game %.2f tod %.4f pos %.3f %.3f %.3f stamina %.1f fps %d at %.3f\n",
         (now - t0) / 1e9, (unsigned long long)frames, game, tod, pos[0], pos[1], pos[2], stamina, framepace_target(),
         now / 1e9);
+    if (load_profile) {
+        LOG("[load-assets] at=%llu reads=%llu bytes=%llu read_ns=%llu yaz0_bytes=%llu yaz0_ns=%llu\n",
+            (unsigned long long)now, (unsigned long long)atomic_load(&g_perfcount[PC_FILE_READS]),
+            (unsigned long long)atomic_load(&g_perfcount[PC_FILE_BYTES]),
+            (unsigned long long)atomic_load(&g_perfcount[PC_FILE_NS]),
+            (unsigned long long)atomic_load(&g_perfcount[PC_YAZ0_BYTES]),
+            (unsigned long long)atomic_load(&g_perfcount[PC_YAZ0_NS]));
+        kernel_profile_load_waits(now);
+    }
 }
 
 // SAVAGEWIND_LOG_SCREENS=1: the pause state and the game's UI screens that exist (their ids), each time they change

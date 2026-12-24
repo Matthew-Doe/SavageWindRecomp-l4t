@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "landfall_probe.h"
 #include "codemods.h"
 #include "control_mem.h"
 #include "gamelib.h"
@@ -109,6 +110,34 @@ void *hle_alloc(uint64_t size) {
     return (void *)a;
 }
 
+// Every function by its guest address, at most three quarters full. A miss of a thread's table comes here, hundreds of
+// times a frame: the binary search below touches a new cache line at most of its 17 steps, this usually one.
+typedef struct { uint64_t addr; GuestFn fn; } FnSlot;
+static FnSlot *fn_hash;  // NULL: out of memory, search instead
+static unsigned fn_hash_shift;
+static inline size_t fn_hash_at(uint64_t addr) { return (size_t)((addr >> 2) * 0x9e3779b97f4a7c15ull >> fn_hash_shift); }
+
+static void fn_hash_build(void) {
+    free(fn_hash);
+    fn_hash = NULL;
+    uint64_t total = 0;
+    for (int t = 0; t < ntables; t++) total += tables[t].count;
+    unsigned bits = 4;
+    while (((uint64_t)3 << bits) / 4 < total) bits++;
+    FnSlot *h = calloc((size_t)1 << bits, sizeof *h);
+    if (!h) return;
+    fn_hash_shift = 64 - bits;
+    size_t mask = ((size_t)1 << bits) - 1;
+    for (int t = 0; t < ntables; t++)
+        for (uint64_t k = 0; k < tables[t].count; k++) {
+            uint64_t addr = tables[t].addrs[k];
+            size_t i = fn_hash_at(addr);
+            while (h[i].addr && h[i].addr != addr) i = (i + 1) & mask;
+            if (!h[i].addr) h[i] = (FnSlot){addr, tables[t].fns[k]};  // (the first table with an address has it)
+        }
+    fn_hash = h;
+}
+
 void dispatch_init(void) {  // (after gamelib_load)
     const GameLibTables *g = gamelib_tables();
     ntables = 0;
@@ -122,9 +151,10 @@ void dispatch_init(void) {  // (after gamelib_load)
         uint64_t n = *m->count;
         if (n) tables[ntables++] = (FnTable){m->addrs, m->fns, n, m->addrs[0], m->addrs[n - 1]};
     }
+    fn_hash_build();
 }
 
-GuestFn dispatch_lookup(uint64_t addr) {
+static GuestFn dispatch_search(uint64_t addr) {
     for (int t = 0; t < ntables; t++) {
         FnTable *ft = &tables[t];
         if (addr < ft->lo || addr > ft->hi) continue;
@@ -137,6 +167,16 @@ GuestFn dispatch_lookup(uint64_t addr) {
         if (lo < ft->count && ft->addrs[lo] == addr) return ft->fns[lo];
     }
     return NULL;
+}
+
+GuestFn dispatch_lookup(uint64_t addr) {
+    const FnSlot *h = fn_hash;
+    if (!h || !addr) return dispatch_search(addr);
+    size_t mask = ((size_t)1 << (64 - fn_hash_shift)) - 1;
+    for (size_t i = fn_hash_at(addr);; i = (i + 1) & mask) {
+        if (h[i].addr == addr) return h[i].fn;
+        if (!h[i].addr) return NULL;
+    }
 }
 
 // The recompiled function a host address is in (the thread dump: runtime/sampler.c sampler_thread_where): an index of
@@ -187,6 +227,9 @@ static inline __attribute__((always_inline)) GuestFn dispatch_resolve(Cpu *c, in
         rt_unwind_point();  // (an HLE call is a reboot's safe point)
         int i = (int)((pc - HLE_BASE) / 16);
         if (i < hle_count) {
+            // Both dispatch caches resolve here before installing a host target.
+            if (landfall_graphics_active() && !strncmp(hle_slots[i].name, "nvn", 3))
+                landfall_forbidden_call(LF_REPLACEMENT, hle_slots[i].name);
             if (hle_slots[i].fn) { *kind = 1; return hle_slots[i].fn; }
             unimpl_pc = pc;
             *kind = 2;
@@ -202,7 +245,7 @@ static inline __attribute__((always_inline)) GuestFn dispatch_resolve(Cpu *c, in
         const char *s = loader_symbol_at(c->x[30], &off);
         FATAL("no function at %llx (lr=%llx %s+%llx)\n", pc, c->x[30], s ? s : "?", off);
     }
-    return f;
+    return landfall_graphics_active() ? landfall_observe(pc, f) : f;
 }
 
 static GuestFn dispatch_slow(Cpu *c) {
@@ -230,7 +273,7 @@ static __attribute__((noinline)) void dispatch_old(Cpu *c) {
 // The new body: the thread's table is found through its KThread (already read for the preemption check), not through
 // the thread-local storage (on Windows: the TLS index, the thread block's slot table, the slot, then the table),
 // holds host (HLE) targets too (the entry's address with bit 0 set; every call of one still passes the unwind point, which
-// only does something while g_rt_unwind is set: then the slow path takes it), and every path that is not a hit is out of
+// handles reboot and guest pause requests: then the slow path takes it), and every path that is not a hit is out of
 // line, so that a hit needs no stack frame (the old body pushed 5 registers and took 0x40 bytes of stack before its first
 // compare). A Cpu without a thread (a host thread calling guest code) takes the old body.
 static __attribute__((noinline, cold)) void dispatch_fast_slow(Cpu *c) {
@@ -264,7 +307,7 @@ static __attribute__((noinline)) void dispatch_fast(Cpu *c) {
     uint64_t pc = c->pc;
     DEntry *e = &tab[(pc >> 2) & (DCACHE - 1)];
     if (__builtin_expect(e->addr == pc, 1)) __attribute__((musttail)) return e->fn(c);
-    if (e->addr == (pc | 1) && !g_rt_unwind) __attribute__((musttail)) return e->fn(c);
+    if (e->addr == (pc | 1) && !g_rt_unwind && !kernel_pause_requested()) __attribute__((musttail)) return e->fn(c);
     __attribute__((musttail)) return dispatch_fast_slow(c);
 }
 
@@ -275,6 +318,7 @@ void rt_dispatch(Cpu *c) {
 }
 
 void guest_call(Cpu *c, uint64_t addr) {
+    if (kernel_pause_requested()) kernel_guest_pause_point();
     uint64_t lr = c->x[30];
     c->x[30] = 0;
     c->pc = addr;

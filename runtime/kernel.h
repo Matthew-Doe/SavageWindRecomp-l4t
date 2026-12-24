@@ -19,6 +19,11 @@ typedef struct KObject {
 
 typedef KObject KEvent;
 
+enum KernelAudioPhase {
+    KERNEL_AUDIO_NONE, KERNEL_AUDIO_HOST, KERNEL_AUDIO_PULL, KERNEL_AUDIO_LOCK,
+    KERNEL_AUDIO_RENDER, KERNEL_AUDIO_UNLOCK, KERNEL_AUDIO_PHASE_COUNT,
+};
+
 struct KThread {
     KObject obj;  // signaled when the thread exits
     Cpu cpu;
@@ -31,6 +36,9 @@ struct KThread {
     // wait state (protected by g_klock)
     WaitKind wait_kind;
     uint64_t wait_addr, wait_mutex;
+#ifdef __linux__
+    struct CondTrace *cond_trace;
+#endif
     uint32_t wait_tag, wait_result;
     KThread *wnext;
     KThread *snext;        // in WaitSynchronization (g_syncwaiters)
@@ -44,6 +52,10 @@ struct KThread {
     int core_waiting;  // the core it waits for in core_acquire (-1: none), for the thread dump
     uint64_t core_ticket;
     bool off_cores;  // runs beside the cores, never holding one (kernel_thread_off_cores)
+    bool guest_paused;
+    unsigned audio_phase;  // diagnostic, atomic on the worker and pause scanner
+    bool wait_sleeping;  // in a kernel or host-only wait (g_klock)
+    int host_tid;    // Linux: the host thread's id, 0 before it runs
     void *dcache;    // dispatch.c: this thread's table of call targets (cpuopts bit 1024), allocated at its first miss
 };
 
@@ -66,6 +78,11 @@ extern KMutex g_klock;
 void klock(void);  // kmutex_lock(&g_klock) (kernel.c)
 extern KThread *g_waitlist;
 
+// Caller holds g_klock: a parked thread must finish its wait before touching guest memory.
+static inline bool kernel_thread_parked(const KThread *t) {
+    return t->wait_sleeping;
+}
+
 KObject *handle_get(uint32_t h);
 uint32_t kernel_new_handle(KObject *o);
 void kernel_signal(KObject *o);  // caller holds g_klock
@@ -82,12 +99,32 @@ void kernel_host_work_end(void);
 // (profiling, runtime/prof_sampler.c) the host threads of the guest threads running now: up to max, with their handles
 // and entry points; returns how many
 int kernel_running_threads(pthread_t *host, uint32_t *handle, uint64_t *entry, int max);
+void kernel_profile_load_waits(uint64_t stamp);
+typedef struct {
+    uint32_t handle, prio;
+    uint64_t entry, cpu_ns;
+} KThreadCpu;
+// Snapshot of live guest threads and their cumulative CPU time. Safe while g_klock is held elsewhere.
+int kernel_thread_cpu_snapshot(KThreadCpu *out, int max);
 void kernel_sample_host_thread(void);  // (profiling) the calling host thread is sampled too (handle 0xf000 + n)
 // A better thread waits for t's core: t lets it have it (dispatch.c, at indirect calls; g_core_best_wait: per core)
 typedef struct { volatile int v; char pad[60]; } __attribute__((aligned(64))) CoreBestWait;  // (one cache line per core)
 extern CoreBestWait g_core_best_wait[4];
 void kernel_preempt(KThread *t);
 uint64_t kernel_heap_size(void);  // bytes from HEAP_BASE set by SetHeapSize
+extern int g_guest_pause;
+static inline bool kernel_pause_requested(void) {
+    return __atomic_load_n(&g_guest_pause, __ATOMIC_ACQUIRE);
+}
+void kernel_guest_pause_point(void);
+// Pair around host-only waits with no core held. Enter and leave without host
+// wait locks held. End completes the pause handshake before guest memory access.
+void kernel_guest_host_wait_begin(void);
+void kernel_guest_host_wait_end(void);
+// Enter unlocked. Waits for an active exclusive section, parks peers, and returns with g_klock unlocked.
+bool kernel_guest_exclusive_begin(uint64_t addr, uint64_t bytes);
+bool kernel_guest_exclusive_range_valid(uint64_t addr, uint64_t bytes);
+void kernel_guest_exclusive_end(void);
 void kernel_memory_setup(int mb);  // game_memory_mb (0: the game's own 3120 MB); once, at start, before the renderer
 uint64_t rt_game_heap_size(void);  // the heap the game asks for (tools/patches.py _game_heap_size)
 uint64_t rt_game_heap_grow(uint64_t size);  // a resource heap's size with game_memory_mb (tools/patches.py _game_heap_grow)

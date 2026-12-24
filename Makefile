@@ -347,6 +347,60 @@ $(B)/rt/%.o: runtime/%.m $(RT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(RTFLAGS) $(RUNTIME_OPTFLAGS) -fobjc-arc -c $< -o $@
 
+# Linux ARM64 SDK diagnostic. Use a dedicated B= directory for an embedded build.
+ifneq ($(LANDFALL_DIR),)
+ifneq ($(PLATFORM)-$(ARCH),linux-aarch64)
+$(error LANDFALL_DIR requires Linux aarch64)
+endif
+NVBUF ?=
+DRM ?=
+RTFLAGS += -DSW_LANDFALL_BUILD
+LANDFALL_OBJS := $(B)/rt/landfall_probe.o $(B)/rt/landfall_hud.o $(B)/rt/services/vi.o $(B)/rt/nvn/vulkan/device.o $(B)/rt/nvn/maxwell/translate.o
+$(LANDFALL_OBJS): RTFLAGS += -DSW_LANDFALL_CLIENT
+$(B)/rt/services/hid_set.o: RTFLAGS += -iquote $(LANDFALL_DIR)/services
+$(B)/rt/services/hid_set.o: $(LANDFALL_DIR)/services/joycon.h
+$(B)/rt/landfall_probe.o: RTFLAGS += -I$(LANDFALL_DIR)/nvshim -I$(LANDFALL_DIR)/present
+$(B)/rt/landfall_probe.o: $(LANDFALL_DIR)/nvshim/client.h $(LANDFALL_DIR)/nvshim/host_control.h $(LANDFALL_DIR)/present/present.h $(LANDFALL_DIR)/present/sdl3.h $(LANDFALL_DIR)/present/frame.h runtime/landfall_memory.h
+# Opt in to the runtime optimization flags for the embedded sources.
+LANDFALL_PGO ?= 0
+LANDFALL_OPTFLAGS := $(if $(filter 1,$(LANDFALL_PGO)),$(RUNTIME_OPTFLAGS))
+LANDFALL_EMBEDDED_OBJ := $(addprefix $(B)/landfall/,client.o frame.o core.o present.o nvdc.o sdl3.o)
+$(B)/landfall/client.o: $(LANDFALL_DIR)/nvshim/client.c $(wildcard $(LANDFALL_DIR)/nvshim/*.h) $(wildcard $(LANDFALL_DIR)/nvshim/client-*.inc) \
+    $(LANDFALL_DIR)/present/direct.h $(LANDFALL_DIR)/present/tegra-dc.h $(LANDFALL_DIR)/present/frame.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 $(LANDFALL_OPTFLAGS) -std=c11 -c $< -o $@
+$(B)/landfall/frame.o: $(LANDFALL_DIR)/present/frame.c $(LANDFALL_DIR)/present/frame.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 $(LANDFALL_OPTFLAGS) -std=c11 -c $< -o $@
+$(B)/landfall/core.o: $(LANDFALL_DIR)/present/core.c $(LANDFALL_DIR)/present/core.h $(LANDFALL_DIR)/present/present.h $(LANDFALL_DIR)/present/frame.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 $(LANDFALL_OPTFLAGS) -std=c11 -pthread -I$(LANDFALL_DIR)/present -c $< -o $@
+$(B)/landfall/present.o: $(LANDFALL_DIR)/present/present.c $(LANDFALL_DIR)/present/present.h $(LANDFALL_DIR)/present/core.h $(LANDFALL_DIR)/present/frame.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 $(LANDFALL_OPTFLAGS) -std=c11 -pthread -I$(LANDFALL_DIR)/present -c $< -o $@
+$(B)/landfall/nvdc.o: $(LANDFALL_DIR)/present/nvdc.c $(LANDFALL_DIR)/present/nvdc.h $(LANDFALL_DIR)/present/present.h $(LANDFALL_DIR)/present/frame.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 $(LANDFALL_OPTFLAGS) -std=c11 -DEGL_NO_X11 $(if $(NVBUF),-I$(NVBUF)) $(if $(DRM),-I$(DRM) -I$(DRM)/libdrm) -I$(LANDFALL_DIR)/present -c $< -o $@
+$(B)/landfall/sdl3.o: $(LANDFALL_DIR)/present/sdl3.c $(LANDFALL_DIR)/present/sdl3.h $(LANDFALL_DIR)/present/present.h $(LANDFALL_DIR)/present/frame.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 $(LANDFALL_OPTFLAGS) -std=c11 $(DEPINC) -I$(LANDFALL_DIR)/present -c $< -o $@
+$(LANDFALL_EMBEDDED_OBJ): $(B)/landfall/opt_config $(if $(filter 1,$(LANDFALL_PGO)),$(if $(filter use,$(PGO)),$(PGO_PROFILE)))
+
+.PHONY: check-landfall-opt-config
+$(B)/landfall/opt_config: check-landfall-opt-config
+	@mkdir -p $(dir $@)
+	@echo "$(LANDFALL_PGO) $(LANDFALL_OPTFLAGS)" | cmp -s - $@ || echo "$(LANDFALL_PGO) $(LANDFALL_OPTFLAGS)" > $@
+
+RT_OBJ += $(LANDFALL_EMBEDDED_OBJ)
+$(RT_OBJ): $(B)/landfall/mode
+endif
+
+# Changing the linked backend in an existing build directory must recompile its caller.
+.PHONY: check-landfall-mode
+$(B)/landfall/mode: check-landfall-mode
+	@mkdir -p $(dir $@)
+	@echo "$(LANDFALL_DIR)" | cmp -s - $@ || echo "$(LANDFALL_DIR)" > $@
+
 # linked to a temp file, then renamed over: a copy of the game still running keeps its (old) file - relinking in
 # place gets running copies killed by macOS (code signature of the changed pages). The temp file keeps the real name
 # (in a folder of its own): on Windows the import library records the name the game code library loads it by.
@@ -386,6 +440,14 @@ gen:  # every module of the exefs, at the addresses tools/layout.py gives them
 	cd tools && ../$(PY) gen.py all ../extracted/exefs ../$(GEN) --hle ../runtime/hle/hle_symbols.txt $(GENSIMD) $(GENLOCALS) $(GENARGS)
 
 gen-objs: $(GEN_OBJ)
+
+# What tools/switch_build.py needs to build a library that this checkout's runtime takes: make switch-build-info
+# ARCH=aarch64, with the GENOPT and RECOMP_LOCALS of the runtime.
+switch-build-info:
+	@mkdir -p build
+	@$(PY) -c 'import json,sys; json.dump(dict(zip(("id", "cflags", "zigflags", "gen"), sys.argv[1:])), sys.stdout, indent=1)' \
+	    '$(GAMELIB_ID)' '$(strip $(GENFLAGS))' '$(GENFLAGS_ZIG)' '$(strip $(GENSIMD) $(GENLOCALS))' > build/switch-build.json
+	@cat build/switch-build.json; echo
 
 
 # Runtime objects only (no generated code, no link): quick compile check
@@ -534,7 +596,7 @@ appimages:
 	tools/linux/appimage.sh x86_64
 	tools/linux/appimage.sh aarch64
 
-.PHONY: dmg all gen gen-helper gen-objs runtime-objs deps deps-windows app dist appimage appimages
+.PHONY: dmg all gen gen-helper gen-objs switch-build-info runtime-objs deps deps-windows app dist appimage appimages
 
 build/test_shaders: tools/test_shaders.m runtime/nvn/maxwell/translate.c runtime/nvn/maxwell/shader.h
 	clang -O1 -fobjc-arc -framework Metal -framework Foundation -o $@ tools/test_shaders.m runtime/nvn/maxwell/translate.c
@@ -1112,3 +1174,47 @@ test-quick-replace: $(B)/test_quick_replace
 
 .PHONY: test-quick-replace
 endif
+
+.PHONY: test-cache
+test-cache:
+	@mkdir -p $(B)
+	clang -std=gnu11 -O2 -Wall -Wextra -Werror -Iruntime tests/test_cache.c -o $(B)/test-cache
+	$(B)/test-cache
+	$(or $(PY),python3) tools/test_cache_lift.py
+
+# Synthetic Linux test, no game files or GPU needed.
+.PHONY: test-landfall
+test-landfall:
+	@test -n "$(LANDFALL_DIR)"
+	@mkdir -p $(B)
+	clang -Wno-format -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Iruntime -Ithird_party \
+	    -DSW_LANDFALL_BUILD -DSW_LANDFALL_CLIENT -I$(LANDFALL_DIR)/nvshim -I$(LANDFALL_DIR)/present tests/test_landfall.c runtime/hle/cache.c runtime/guest_swap.c $(LANDFALL_DIR)/present/frame.c -o $(B)/test-landfall
+	env -u LANDFALL_PRESENT $(B)/test-landfall
+	LANDFALL_PRESENT=direct $(B)/test-landfall --direct
+	clang -std=gnu11 -O2 -Wall -Wextra -Werror -iquote $(LANDFALL_DIR)/services tests/test_landfall_input.c -o $(B)/test-landfall-input
+	$(B)/test-landfall-input
+	clang -Wno-format -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Iruntime -Ithird_party \
+	    -DSW_LANDFALL_BUILD -DSW_LANDFALL_CLIENT tests/test_am.c -o $(B)/test-am
+	$(B)/test-am
+	clang -Wno-format -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Iruntime -Ithird_party \
+	    tests/test_landfall_pause.c runtime/ksync.c -pthread -o $(B)/test-landfall-pause
+	$(B)/test-landfall-pause
+	clang -O2 -Wall -Wextra -Iruntime -DSW_LANDFALL_BUILD -I$(LANDFALL_DIR)/nvshim \
+	    tests/test_landfall_swap.c runtime/guest_swap.c -pthread -o $(B)/test-landfall-swap
+	$(B)/test-landfall-swap
+	clang -O2 -Wall -Wextra -Iruntime -DSW_LANDFALL_BUILD -DSW_LANDFALL_CLIENT tests/test_landfall_hud.c -pthread -lm \
+	    -o $(B)/test-landfall-hud
+	$(B)/test-landfall-hud
+	clang -Wno-format -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Iruntime -Ithird_party \
+	    -DSW_LANDFALL_BUILD -DSW_LANDFALL_CLIENT -I$(LANDFALL_DIR)/nvshim -I$(LANDFALL_DIR)/present tests/test_landfall_tracking.c runtime/hle/cache.c runtime/guest_swap.c $(LANDFALL_DIR)/present/frame.c -o $(B)/test-landfall-tracking
+	$(B)/test-landfall-tracking
+
+$(B)/test_linux_platform: tests/test_linux_platform.c runtime/platform/linux.c runtime/platform.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -ffunction-sections -fdata-sections $(OSFLAGS) $(DEPINC) -Iruntime -Ithird_party -o $@ \
+	    tests/test_linux_platform.c runtime/platform/linux.c -Wl,--gc-sections -lpthread -ldl -lm
+
+test-platform-linux: $(B)/test_linux_platform
+	$(B)/test_linux_platform
+
+.PHONY: test-platform-linux

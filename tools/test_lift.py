@@ -16,7 +16,7 @@ import sys
 import unicorn as uc
 from unicorn import arm64_const as A
 
-from gen import single_with_locals
+from gen import MIXED_LOCALS, single_with_locals
 from lifter import Lifter, Unsupported, emit_asm_batch, bits
 from nso import Nso
 
@@ -74,11 +74,11 @@ def classify(w):
     return 'ok'
 
 
-def to_test_body(ins, pc):
+def to_test_body(ins, pc, operands=False):
     if ins.kind == 'op':
         return ins.code
     if ins.kind == 'asm':
-        return emit_asm_batch([ins.asm])
+        return emit_asm_batch([ins.asm], operands=operands)
     nxt = f'0x{pc + 4:x}ull'
     if ins.kind == 'b':
         return f'c->pc = 0x{ins.target:x}ull;'
@@ -143,8 +143,8 @@ def main():
         pc = base + lo + i * 4
         try:
             ins = lifter.lift(w, pc)
-            body = to_test_body(ins, pc)
-            if with_locals and ins.kind != 'asm':
+            body = to_test_body(ins, pc, operands=with_locals and MIXED_LOCALS)
+            if with_locals and (ins.kind != 'asm' or MIXED_LOCALS):
                 body = single_with_locals(body)
         except Unsupported as e:
             unsupported[str(e).split(' ')[0]] = unsupported.get(str(e).split(' ')[0], 0) + 1
@@ -153,7 +153,8 @@ def main():
         if len(picks) >= count:
             break
 
-    work = os.path.join(ROOT, 'build', 'test_lift' + ('_locals' if with_locals else ''))
+    work = os.path.join(os.environ.get('SW_TEST_DIR', os.path.join(ROOT, 'build')),
+                        'test_lift' + ('_locals' if with_locals else ''))
     os.makedirs(work, exist_ok=True)
     img_path = os.path.join(work, 'image.bin')
     with open(img_path, 'wb') as f:

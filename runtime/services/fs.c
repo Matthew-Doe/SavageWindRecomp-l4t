@@ -24,6 +24,8 @@
 #include "../dlc_check.h"
 #include "../benchmark.h"
 #include "../game_sites.h"
+#include "../guest_swap.h"
+#include "../graphics_mode.h"
 #include "../framepace.h"
 #include "../hle.h"
 #include "../ipc.h"
@@ -932,6 +934,11 @@ static void inventory_layout_from_overlay(const char *host) {
 // its alignment) and the pack is served from memory; the archive's ResourceSizeTable entry grows with it.
 // SAVAGEWIND_NO_HUD_LETTERS=1: the game's letters.
 
+static bool hud_letters_enabled(void) {
+    // Only Vulkan replaces the spare icon cells with the dim button labels.
+    return !sw_graphics_is_landfall() && !getenv("SAVAGEWIND_NO_HUD_LETTERS");
+}
+
 #define HUD_ICON_SCALE 1.5f
 
 // One layout (FLYT, little-endian, a single font), patched into out (room for n + 64 bytes); returns its size or 0
@@ -1513,7 +1520,7 @@ static void hud_letters_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz)
         node = sarc_find(pack, pn, "Layout/Common.sblarc", &pdoff, &ps, &pe);
     if (node >= 0) arc = yaz0_unpack(pack + pdoff + ps, pe - ps, &an);
     if (R == &images[0] && arc) inventory_layout_from_common(arc, an);
-    if (getenv("SAVAGEWIND_NO_HUD_LETTERS")) { free(pack), free(arc); return; }
+    if (!hud_letters_enabled()) { free(pack), free(arc); return; }
     const char *why = node < 0 ? "no Layout/Common.sblarc" : !arc ? "archive not readable" : NULL;
     int pos[4];
     glyphs_hud_positions(pos);
@@ -1628,7 +1635,7 @@ static void font_widths_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz)
             mods_find_file(R->ov_sub, p, host, sizeof host, NULL, 0))
             font_pack_note(host);
     }
-    if (getenv("SAVAGEWIND_NO_HUD_LETTERS")) return;
+    if (!hud_letters_enabled()) return;
     int done = 0, nf = 0;
     for (int k = 0; k < R->rom_nfiles && nf < 8; k++) {
         const char *p = R->rom_files[k].path;
@@ -2284,7 +2291,7 @@ static ssize_t romfs_read(RomImage *m, uint8_t *dst, uint64_t size, uint64_t off
                 // texture pack of 3668 files passed Linux's usual 1024 after two hours of travel; every file read
                 // then failed and the game froze, #1538)
                 int fd = in < m->ov[i].size ? open(m->ov[i].path, O_RDONLY) : -1;
-                r = fd >= 0 ? pread(fd, dst + done, n < m->ov[i].size - in ? n : m->ov[i].size - in, (off_t)in) : 0;
+                r = fd >= 0 ? guest_swap_pread(fd, dst + done, n < m->ov[i].size - in ? n : m->ov[i].size - in, (off_t)in) : 0;
                 if (fd >= 0) close(fd);
             }
             if (r < 0) r = 0;
@@ -2852,7 +2859,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
             n = 0;
         } else {
             uint64_t ft0 = plat_now_ns();
-            n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
+            n = guest_swap_pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
             perfcount_add(PC_FILE_READS, 1), perfcount_add(PC_FILE_NS, plat_now_ns() - ft0);
             if (n > 0) perfcount_add(PC_FILE_BYTES, (uint64_t)n);
         }

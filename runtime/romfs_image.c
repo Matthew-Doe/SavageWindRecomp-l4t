@@ -3,6 +3,7 @@
 #include "romfs_image.h"
 
 #include "platform.h"  // (Windows: pread)
+#include "guest_swap.h"
 #include "romfs_build.h"
 #include "rt.h"
 
@@ -85,7 +86,7 @@ static bool read_file(RomfsImage *img, int i, uint8_t *dst, uint64_t n, uint64_t
     int fd = file_fd(img, i, &slot);
     pthread_mutex_unlock(&img->lock);
     if (fd < 0) return false;
-    bool ok = pread(fd, dst, n, (off_t)off) == (ssize_t)n;
+    bool ok = guest_swap_pread(fd, dst, n, (off_t)off) == (ssize_t)n;
     pthread_mutex_lock(&img->lock);
     if (slot >= 0) img->open[slot].busy--;
     else close(fd);
@@ -94,7 +95,7 @@ static bool read_file(RomfsImage *img, int i, uint8_t *dst, uint64_t n, uint64_t
 }
 
 ssize_t romfs_image_pread(RomfsImage *img, void *dst_, uint64_t n, uint64_t off) {
-    if (img->bin_fd >= 0) return pread(img->bin_fd, dst_, n, (off_t)off);
+    if (img->bin_fd >= 0) return guest_swap_pread(img->bin_fd, dst_, n, (off_t)off);
     const RomfsLayout *l = &img->layout;
     uint8_t *dst = dst_;
     memset(dst, 0, n);

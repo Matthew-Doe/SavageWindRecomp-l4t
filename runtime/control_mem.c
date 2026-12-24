@@ -19,6 +19,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #else
+#include "guest_swap.h"
 #include <sys/uio.h>
 #include <unistd.h>
 #endif
@@ -127,7 +128,8 @@ static bool copy_memory(uint64_t a, void *buf, size_t n, bool write) {
     return mach_vm_read_overwrite(mach_task_self(), a, n, (mach_vm_address_t)buf, &done) == KERN_SUCCESS && done == n;
 #else
     struct iovec local = {buf, n}, remote = {(void *)(uintptr_t)a, n};
-    ssize_t done = write ? process_vm_writev(getpid(), &local, 1, &remote, 1, 0)
+    // The pages may be in the middle of a swap (guest_swap.h).
+    ssize_t done = write ? guest_swap_writev(&local, &remote, 1)
                          : process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
     if (done < 0 && a >= g_mem_direct_lo && a + n <= g_mem_direct_hi) {  // (the heap's dma-buf mapping: control_mem.h)
         if (write) memcpy((void *)(uintptr_t)a, buf, n);

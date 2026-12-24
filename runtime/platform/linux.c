@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <link.h>
 #include <pthread.h>
 #include <dirent.h>
 #include <sched.h>
@@ -21,6 +23,7 @@
 
 #include "../gamelib.h"
 #include "../platform.h"
+#include "../guest_swap.h"
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
@@ -48,10 +51,24 @@ bool plat_reset_guest(uint64_t lo, uint64_t hi) {
 
 void plat_commit(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
 
-bool plat_committed_range(uint64_t addr, uint64_t end, uint64_t *a, uint64_t *e) {  // (the whole window is backed)
+bool plat_committed_range(uint64_t addr, uint64_t end, uint64_t *a, uint64_t *e) {
     if (addr >= end) return false;
-    *a = addr, *e = end;
-    return true;
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[1024], perms[5];
+    uint64_t lo, hi;
+    bool found = false;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "%" SCNx64 "-%" SCNx64 " %4s", &lo, &hi, perms) != 3 || hi <= addr) continue;
+        if (lo >= end) break;
+        if (perms[0] != 'r') continue;
+        *a = addr > lo ? addr : lo;
+        *e = hi < end ? hi : end;
+        found = *a < *e;
+        break;
+    }
+    fclose(f);
+    return found;
 }
 
 void plat_decommit(uint64_t addr, uint64_t size) {
@@ -62,6 +79,57 @@ void plat_decommit(uint64_t addr, uint64_t size) {
 int plat_protect(uint64_t addr, uint64_t size, int prot) {
     int p = prot == PLAT_PROT_NONE ? PROT_NONE : prot == PLAT_PROT_READ ? PROT_READ : PROT_READ | PROT_WRITE;
     return mprotect((void *)(uintptr_t)addr, size, p);
+}
+
+// ---- 2 MiB pages. The Switch's Cortex-A57 holds 48 instruction and 32 data translations before it asks its second
+// level, and the game's code alone is 129 MB. Documentation/vm/transhuge.txt: with "defrag" at its default the kernel
+// compacts memory only for ranges that ask. Without that most attempts fall back to 4 KiB pages on a 4 GB console.
+#define HUGE_PAGE ((uintptr_t)2 << 20)
+
+static bool huge_pages_ask(uint64_t addr, uint64_t size) {
+    return !madvise((void *)(uintptr_t)addr, size, MADV_HUGEPAGE);
+}
+
+struct huge_code_segment { uintptr_t inside, start, end; };
+static int huge_code_find(struct dl_phdr_info *info, size_t size, void *data) {
+    struct huge_code_segment *s = data;
+    (void)size;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *p = &info->dlpi_phdr[i];
+        uintptr_t start = info->dlpi_addr + p->p_vaddr;
+        if (p->p_type != PT_LOAD || p->p_flags != (PF_R | PF_X) || s->inside < start || s->inside - start >= p->p_filesz)
+            continue;
+        s->start = start;
+        s->end = start + p->p_filesz;
+        return 1;
+    }
+    return 0;
+}
+
+// Replace the whole 2 MiB blocks of the loaded code segment that holds `inside` with a private copy that can use huge
+// pages. Nothing may run in that segment meanwhile. Returns the bytes replaced, 0 with the mapping left as it was.
+size_t plat_huge_code(const void *inside, size_t limit) {
+    struct huge_code_segment s = {.inside = (uintptr_t)inside};
+    if (!dl_iterate_phdr(huge_code_find, &s)) return 0;
+    uintptr_t a = (s.start + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1), e = s.end & ~(HUGE_PAGE - 1);
+    if (e <= a) return 0;
+    limit &= ~(HUGE_PAGE - 1);
+    size_t n = limit && limit < e - a ? limit : e - a;
+    e = a + n;
+    char *raw = mmap(NULL, n + HUGE_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) return 0;
+    char *copy = (char *)(((uintptr_t)raw + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1));
+    size_t head = (size_t)(copy - raw);
+    if (head) munmap(raw, head);
+    if (HUGE_PAGE - head) munmap(copy + n, HUGE_PAGE - head);
+    if (!huge_pages_ask((uintptr_t)copy, n)) { munmap(copy, n); return 0; }
+    memcpy(copy, (void *)a, n);
+    __builtin___clear_cache(copy, copy + n);
+    if (mprotect(copy, n, PROT_READ | PROT_EXEC)) { munmap(copy, n); return 0; }
+    // The kernel can drop the old mapping before it reports a failure, and then there is no code to go back to.
+    if (mremap(copy, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)a) != (void *)a) abort();
+    __builtin___clear_cache((char *)a, (char *)e);
+    return n;
 }
 
 // ---- time
@@ -135,6 +203,23 @@ void plat_thread_realtime(uint64_t period_ns) {
 }
 
 void plat_thread_elevate(void) {}
+
+// Raising needs CAP_SYS_NICE, RLIMIT_NICE or rtkit's consent, and a thread that was lowered cannot be put back without
+// one of them. So a thread is lowered only where raising was refused, and then for good.
+bool plat_thread_important(int tid, bool important, bool may_raise) {
+    static _Atomic int raises = -1;  // -1: not tried yet
+    const int step = 10;
+    int can = may_raise ? raises : 0;
+    if (can < 0) {
+        if (!important) return false;  // (the first important thread finds out)
+        can = !setpriority(PRIO_PROCESS, (id_t)tid, -step) || SDL_SetLinuxThreadPriority(tid, -step);
+        raises = can;
+        return can;
+    }
+    if (can) return !setpriority(PRIO_PROCESS, (id_t)tid, important ? -step : 0) ||
+                    (important && SDL_SetLinuxThreadPriority(tid, -step));
+    return !important && !setpriority(PRIO_PROCESS, (id_t)tid, step);
+}
 
 // ---- process
 // stdout / stderr go to savagewind.log in the data folder (runtime/paths.h; rt_paths_init runs later, so the same rule
@@ -349,6 +434,9 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     // x86-64 has no link register: report the return address on top of the stack (valid at function entry)
     uint64_t pc = (uint64_t)uc->uc_mcontext.gregs[REG_RIP], sp = (uint64_t)uc->uc_mcontext.gregs[REG_RSP], lr = 0;
     if (sig != SIGSEGV || (fa & ~0xFFFull) != (sp & ~0xFFFull)) lr = *(uint64_t *)(uintptr_t)sp;
+#endif
+#ifdef SW_LANDFALL_BUILD
+    if ((sig == SIGSEGV || sig == SIGBUS) && guest_swap_fault((uintptr_t)fa)) return;
 #endif
     if (rt_fault_watch(fa, pc)) return;
     char what[32];

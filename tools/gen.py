@@ -18,11 +18,13 @@ patterns all find (bringing up a new version); --no-sites generates without site
 of tools/test_layout.py).
 
 --simd: FP/SIMD/CRC32 as AArch64 inline asm (default on arm64 hosts) or portable C (default elsewhere).
+SAVAGEWIND_ASM_FULL=1 restores the old load/store-all assembly batches for comparison.
 
 --locals: each function keeps its most used registers (tools/regs.py) and its flags (tools/flags.py) in C locals
 instead of the Cpu, so clang can hold them in host registers (docs/RECOMP-LOCALS.md). --reg-locals N: how many
 registers (default 6); --no-callee-saved-trust: reload X19-X29 and SP after every call too. The Makefile's
 RECOMP_LOCALS=1 (the default) passes --locals, and the start screen's build (runtime/gamebuild.c) the same.
+SAVAGEWIND_MIXED_LOCALS=0 leaves functions with FP/SIMD assembly batches without locals, as they were.
 """
 import argparse
 import bisect
@@ -46,10 +48,12 @@ import layout
 import patches
 import regs
 from analyze import eh_frame_extents, eh_frame_functions
-from lifter import Insn, Lifter, Unsupported, bits, emit_asm_batch, hx, sext
+from lifter import ASM_FULL, SCRATCH, Insn, Lifter, Unsupported, bits, emit_asm_batch, hx, sext
 from nso import Nso, R_AARCH64_JUMP_SLOT, R_AARCH64_RELATIVE, header
 
 SCRATCH_MEM = 0x7300000000
+# --locals also in functions with FP/SIMD assembly batches. 0: those stay on the Cpu, the output as it was before.
+MIXED_LOCALS = not ASM_FULL and os.environ.get('SAVAGEWIND_MIXED_LOCALS') != '0'
 # An instruction's C reads the flags (Module._reads_flags; from PR #324 by Hiorac)
 FLAG_READ = re.compile(r'\b(?:COND_|FLAG_)|\b(?:adc|sbc|adcs|sbcs)\d+\(|c->nzcv(?! =)')
 
@@ -81,9 +85,10 @@ def sanitize(sym):
 class Locals:
     """gen.py --locals: registers per function in locals (tools/regs.py), and the registers a call leaves alone."""
 
-    def __init__(self, n=regs.LOCALS, callee_saved=True):
+    def __init__(self, n=regs.LOCALS, callee_saved=True, mixed=MIXED_LOCALS):
         self.n = n
         self.kept = regs.CALLEE_SAVED if callee_saved else frozenset()
+        self.mixed = mixed
 
 
 class Module:
@@ -239,7 +244,7 @@ class Module:
     def _sets_flags(self, a):
         ins = self.lift(a)
         if ins.kind == 'asm':
-            return ins.asm.flags
+            return ins.asm.fwrite
         return ins.kind == 'op' and re.search(r'\b(adds|subs|adcs|sbcs|logic)\d+\(|nzcv', ins.code) is not None
 
     # Whether code reads the flags it is entered with (from PR #324 by Hiorac, "Recompiled code: flags in a local where
@@ -247,6 +252,8 @@ class Module:
     # that reads them, and at a tail exit only when the code jumped to may read them before it sets them.
     def _reads_flags(self, a):
         ins = self.lift(a)
+        if ins.kind == 'asm':
+            return ins.asm.fread
         text = ins.cond if ins.kind == 'bcond' else ins.code if ins.kind == 'op' else ''
         return FLAG_READ.search(text) is not None
 
@@ -269,7 +276,7 @@ class Module:
             ins = self.lift(a)
             if ins.kind in ('bl', 'blr', 'ret', 'trap'):
                 return False
-            if ins.kind == 'br' or ins.kind == 'asm':
+            if ins.kind == 'br' or (ins.kind == 'asm' and not self.locals.mixed):   # (as it was: MIXED_LOCALS)
                 return unknown
             if ins.kind == 'b':
                 a = ins.target
@@ -519,7 +526,32 @@ class Module:
         succ.append([])
         return succ
 
-    def _flag_plan(self, entry, end, tables, succ):
+    def _asm_batches(self, entry, end, labels):
+        """(index of the first instruction, [AsmInsn]) of each run of FP/SIMD instructions that becomes one asm block.
+        A run ends at a label, a patch site, 24 instructions, or when emit_asm_batch would run out of scratch
+        registers, so nothing enters one in the middle. The passes for locals see a batch as one instruction, at its
+        first index: what it reads before writing it and what it leaves."""
+        batch, gprs, consts, nzcv = [], set(), 0, False
+        for i, a in enumerate(range(entry, end, 4)):
+            ins = self.lift(a)
+            asm = ins.asm if a not in self.patches else None
+            gs = {g for _, g in asm.gprs} if asm else set()
+            nc = len(asm.consts) if asm else 0
+            needs_flags = (asm.flags if ASM_FULL else asm.fread or asm.fwrite) if asm else False
+            # (as emit_asm_batch hands them out: x16 is not for registers in a batch that uses the flags)
+            need = len(gprs | gs) + consts + nc + int(nzcv or needs_flags)
+            if batch and (not asm or a in labels or len(batch) == 24 or need > len(SCRATCH)):
+                yield i - len(batch), batch
+                batch, gprs, consts, nzcv = [], set(), 0, False
+            if asm:
+                batch.append(asm)
+                gprs.update(gs)
+                consts += nc
+                nzcv |= needs_flags
+        if batch:
+            yield (end - entry) // 4 - len(batch), batch
+
+    def _flag_plan(self, entry, end, tables, succ, batches):
         """tools/flags.py plan of entry..end over the flow succ (_flow)."""
         n = (end - entry) // 4
         # (a fall into the next function, or a tail branch, publishes only if the code there can read them first)
@@ -531,6 +563,9 @@ class Module:
                 mems.add(i)
                 exits.add(i)   # (its C sees the Cpu's flags: they are published before it)
                 effects.append((False, None))
+                continue
+            if k == 'asm':
+                effects.append(flags.effect(batches.get(i, '')))
                 continue
             if k in ('bl', 'blr'):
                 mems.add(i)
@@ -556,15 +591,30 @@ class Module:
         else:
             out = [f'void {fname(entry)}(Cpu *c) {{', f'    FN_ENTER({hx(entry)});']
         all_labels = mode == 'resume' or (mode == 'plain' and bool(tables))
+        if all_labels:
+            labels = set(range(entry, end, 4))
+        has_asm = any(self.lift(a).kind == 'asm' for a in range(entry, end, 4))
         # Registers and flags in locals (tools/regs.py, tools/flags.py; gen.py --locals): not where the all-instruction
-        # fallback switches on c->pc to any instruction, nor around FP/SIMD inline asm, which works on the Cpu.
-        local = (self.locals is not None and not all_labels
-                 and not any(self.lift(a).kind == 'asm' for a in range(entry, end, 4)))
+        # fallback switches on c->pc to any instruction.
+        local = self.locals is not None and not all_labels and (not has_asm or self.locals.mixed)
+        mixed = local and has_asm
+        succ = self._flow(entry, end, tables) if local else None
+        groups = dict(self._asm_batches(entry, end, labels)) if has_asm else {}
+        batches = {i: emit_asm_batch(batch, operands=mixed) for i, batch in groups.items()}
         spill, reload, reload_call = (regs.SPILL, regs.RELOAD, regs.RELOAD_CALL) if local else ('', '', '')
         opaque, end_opaque = (regs.OPAQUE, regs.END) if local else ('', '')
-        succ = self._flow(entry, end, tables) if local else None
-        fp = self._flag_plan(entry, end, tables, succ) if local else None
+        fp = self._flag_plan(entry, end, tables, succ, batches) if local else None
         fl = fp is not None and fp.used
+        conds = []   # variables of the batches' condition outputs (flags.Plan.asm_outputs)
+        if mixed and fl:
+            codes = [ins.cond if ins.kind == 'bcond' else batches.get(i, ins.code) or ''
+                     for i, ins in enumerate(map(self.lift, range(entry, end, 4)))] + ['']
+            writers = [i for i, batch in groups.items() if any(a.fwrite for a in batch)]
+            for i, names in fp.asm_outputs(codes, writers).items():
+                if names is not None:
+                    out_vars = {n: flags.cond_var(i, n) for n in names}
+                    conds += out_vars.values()
+                    batches[i] = emit_asm_batch(groups[i], operands=True, conds=out_vars)
 
         def fx(i, code):
             return fp.rewrite(i, code) if fl else code
@@ -575,16 +625,10 @@ class Module:
         def fload(i):
             return fp.reload(i) if fl else ''
 
-        body = []  # (instruction index, or None for a label or an asm batch, line)
-        batch = []
+        body = []  # (instruction index, or None for a label, line)
 
         def emit(i, line):
             body.append((i, line))
-
-        def flush():
-            if batch:
-                emit(None, '    ' + emit_asm_batch(batch))
-                batch.clear()
 
         def jump(t, i):
             if entry <= t < end:
@@ -608,47 +652,32 @@ class Module:
             refs.add(t)
             return f'{publish(i)}{spill}__attribute__((musttail)) return {fname(t)}(c);'
 
-        if all_labels:
-            labels = set(range(entry, end, 4))
         miss = f'__attribute__((musttail)) return {fname(entry)}_r(c);' if mode == 'fast' else 'goto L_dispatch;'
         last = None
         for i, a in enumerate(range(entry, end, 4)):
             ins = self.lift(a)
             if a in labels:
-                flush()
                 emit(None, f'L_{a:x}:;')
             if a in self.patches:  # hand-written replacement for one instruction (tools/patches.py)
-                flush()
                 text = self.patches[a](self, a)
+                if mixed or not local:
+                    # a patch may name the guest sp's local (sp_); without locals it is the Cpu's own, which is current
+                    # here in a function with FP/SIMD inline asm too, whether or not that keeps sp in a local
+                    text = re.sub(r'\bsp_\b', 'c->sp', text)
                 if local:
                     # it calls into the runtime with c, which may read and write any register: it runs on the Cpu,
                     # after a spill and with the flags published, and every register is loaded again after it,
                     # also where it jumps to a label
                     text = re.sub(r'goto (L_[0-9a-f]+);', lambda g: f'{{{reload}{fload(i)} goto {g.group(1)}; }}', text)
                     text = f'{spill}{publish(i)}{opaque}{text}{end_opaque}{reload}{fload(i)}'
-                else:
-                    # a patch may name the guest sp's local (sp_); without locals (RECOMP_LOCALS=0, or a function
-                    # with FP/SIMD inline asm, as on Arm hosts) it is the Cpu's own
-                    text = re.sub(r'\bsp_\b', 'c->sp', text)
                 emit(i, '    ' + text)
                 last = 'op'
                 continue
             k = ins.kind
-            if k == 'asm':
-                if len(batch) >= 24:
-                    flush()
-                batch.append(ins.asm)
-                try:
-                    emit_asm_batch(batch)
-                except Unsupported:
-                    batch.pop()
-                    flush()
-                    batch.append(ins.asm)
-                last = k
-                continue
-            flush()
-            if k == 'op':
-                code = fx(i, ins.code)
+            if k in ('op', 'asm'):
+                if k == 'asm' and i not in batches:
+                    continue
+                code = fx(i, batches[i] if k == 'asm' else ins.code)
                 emit(i, f'    {spill}{code}{reload}' if local and regs.ESCAPE.search(code) else '    ' + code)
             elif k == 'trap':
                 emit(i, f'    {spill}{ins.code}')
@@ -685,7 +714,6 @@ class Module:
             elif k == 'ret':
                 emit(i, f'    {spill}return;')
             last = k
-        flush()
         n = (end - entry) // 4
         if last not in ('b', 'br', 'ret', 'trap'):
             emit(n, '    ' + jump(end, n) if end < self.hi else f'    {spill}rt_udf(c, {hx(end)});')
@@ -696,9 +724,9 @@ class Module:
                     texts[i] += line
             clean = {i for i, a in enumerate(range(entry, end, 4))
                      if a in self.patches or self.lift(a).kind in ('bl', 'blr') or regs.RELOAD in texts[i]}
-            rp = regs.plan(texts, succ, clean, self.locals.n, self.locals.kept)
+            rp = regs.plan(texts, succ, clean, self.locals.n, self.locals.kept, min_refs=2 if mixed else 1)
             if fl:
-                out.append('    ' + fp.decl())
+                out.append('    ' + fp.decl() + (f' int {", ".join(conds)};' if conds else ''))
                 self.stats['local_flag_functions'] += 1
                 self.stats['flag_reads_direct'] += sum(1 for k in fp.reader if k and k != 'nz')
                 self.stats['flag_reads_packed'] += sum(1 for k in fp.reader if k == 'nz')

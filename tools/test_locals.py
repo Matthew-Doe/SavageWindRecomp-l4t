@@ -17,6 +17,9 @@ same states, and X0-X30, SP and the stack memory must match Unicorn's in both (N
 targets, which copy it into x16 / x17).
 
 Usage: test_locals.py [--functions N] [--cases K] [--seed S] [--no-callee-saved-trust] [--reg-locals N]
+       test_locals.py --asm-program FILE [--run-asm] [--sysroot DIR] [same options as above]
+
+--asm-program builds the test of functions with FP/SIMD assembly batches for AArch64 Linux: tools/test_locals_asm.py.
 """
 import argparse
 import os
@@ -137,7 +140,7 @@ def fixed_functions(at):
     return out, a.pc()
 
 
-def random_function(r, at, ext, feats):
+def random_function(r, at, ext, feats, batch=None):
     """Words of one random test function at `at`; ext: {name: address}. Returns (words, patch sites
     {address: label address})."""
     a = Asm(at)
@@ -213,7 +216,9 @@ def random_function(r, at, ext, feats):
 
     def item(depth=0):
         k = r.random()
-        if k < 0.35:
+        if batch and k < 0.21:
+            batch(a, r, st)
+        elif k < 0.35:
             plain()
         elif k < 0.55:
             flag_def()
@@ -250,6 +255,8 @@ def random_function(r, at, ext, feats):
         else:
             plain()
 
+    if batch:
+        batch(a, r, st)
     if 'loop' in feats and r.random() < 0.5:
         a.put(movz(1, COUNTER, r.randrange(1, 4)))
         a.label('loop')
@@ -285,16 +292,23 @@ def random_function(r, at, ext, feats):
 class SynthModule(gen.Module):
     """gen.Module over hand-assembled words, without an NSO."""
 
-    def __init__(self, words, locals_):
+    def __init__(self, words, locals_, simd='c'):
         self.name, self.base = 'test', CODE
         self.lo, self.hi = CODE, CODE + 4 * len(words)
         self.words = words
-        self.lifter = Lifter(CODE, 'c')
+        self.lifter = Lifter(CODE, simd)
         self.cache, self.stats, self.mu, self.cs = {}, Counter(), None, None
         self.fdes, self.fde_starts, self.jt_cache = [], [], {}
         self.setjmps, self.sites, self.patches = set(), {}, {}
         self.locals = locals_
         self.entry_flags = {}
+
+
+class AloneModule(SynthModule):
+    def _asm_batches(self, entry, end, labels):
+        for i, a in enumerate(range(entry, end, 4)):
+            if self.lift(a).kind == 'asm' and a not in self.patches:
+                yield i, [self.lift(a).asm]
 
 
 def patch_text(label):
@@ -304,17 +318,24 @@ def patch_text(label):
     return f
 
 
-def generate(words, starts, patches, setjmp, longjmp, locals_):
-    m = SynthModule(words, locals_)
+def generate(words, starts, patches, setjmp, longjmp, locals_, simd='c', tables_at=None, alone=False):
+    """The module's C and the generator's statistics. tables_at: {function: its jump tables}; alone: each FP/SIMD
+    instruction in an asm block of its own."""
+    m = (AloneModule if alone else SynthModule)(words, locals_, simd)
     m.setjmps = {setjmp}
     m.patches = {a: patch_text(t) for a, t in patches.items()}
     hle = {longjmp: 'longjmp'}
-    out = ['#include "cpu.h"', '#include <setjmp.h>', 'jmp_buf *rt_setjmp_slot(Cpu *c, uint64_t gbuf);',
-           'void hle_longjmp(Cpu *c);']
+    out = ['#include "test_locals_asm.h"'] if simd == 'asm' else ['#include "cpu.h"', '#include <setjmp.h>']
+    out += ['jmp_buf *rt_setjmp_slot(Cpu *c, uint64_t gbuf);', 'void hle_longjmp(Cpu *c);']
     out += [f'void {gen.fname(s)}(Cpu *c);' for s in starts]
     for i, s in enumerate(starts):
         end = starts[i + 1] if i + 1 < len(starts) else m.hi
         labels, ext, tables = m.scan(s, end)
+        if tables_at and s in tables_at:
+            tables = tables_at[s]
+            for targets in tables.values():
+                if targets != 'all':
+                    labels.update(targets)
         labels |= {t for p, t in patches.items() if s <= p < end}
         out += m.emit_function(s, end, labels, tables, hle)
     out.append('const uint64_t fn_addrs[] = {' + ', '.join(hx(s) for s in starts) + '};')
@@ -482,15 +503,34 @@ int main(int argc, char **argv) {
 '''
 
 
-def main():
-    ap = argparse.ArgumentParser(usage=__doc__)
-    ap.add_argument('--functions', type=int, default=400)
-    ap.add_argument('--cases', type=int, default=6)
-    ap.add_argument('--seed', type=int, default=1)
-    ap.add_argument('--reg-locals', type=int, default=gen.regs.LOCALS)
-    ap.add_argument('--no-callee-saved-trust', action='store_true')
-    ap.add_argument('--show', type=int, default=10)
-    args = ap.parse_args()
+def check_flag_search():
+    """gen.py's search for code that reads the flags it is entered with (Module._entry_flags), over FP/SIMD assembly."""
+    fmov, fcmp, fcsel, fccmp = 0x1E204002, 0x1E212000, 0x1E210C00, 0x1E220403   # s2, s0; s0, s1; s0, s0, s1, eq; ...
+    mixed = gen.Locals(mixed=True)
+    for full in (False, True):   # SAVAGEWIND_ASM_FULL changes what a batch loads, not what its instructions do
+        was, gen.ASM_FULL = gen.ASM_FULL, full
+        for w, reads, sets in ((fcsel, 1, 0), (fccmp, 1, 1), (fcmp, 0, 1), (0x1E202008, 0, 1), (fmov, 0, 0),
+                               (0x1E222820, 0, 0), (0x1E21EC00, 0, 0), (0x4E284820, 0, 0), (0x9AC55C20, 0, 0),
+                               (0x3DC000A1, 0, 0)):   # fcmp s0, #0; fadd; fcsel ..., al; aese; crc32cx; ldr q1, [x5]
+            m = SynthModule([w], mixed, 'asm')
+            assert (m._reads_flags(CODE), m._sets_flags(CODE)) == (reads, sets), hex(w)
+        for words, at_exit, at_call in (([fmov, fcsel, RET], True, True), ([fmov, fcmp, RET], False, False),
+                                        ([fmov, fmov, RET], False, False), ([fmov, fccmp, RET], True, True),
+                                        ([fmov, addsub_reg(1, 1, 1, 31, 0, 1), fcsel, RET], False, False),
+                                        ([fmov, br(3)], True, False)):
+            m = SynthModule(words, mixed, 'asm')
+            assert (m._entry_flags(CODE, True), m._entry_flags(CODE, False)) == (at_exit, at_call), words
+        gen.ASM_FULL = was
+    # The caller publishes its flags to a callee or a tail target that reads them behind an FMOV, and to no other.
+    for last in (fcsel, fcmp):
+        words = [addsub_imm(1, 1, 1, 31, 0, 0), bl(CODE + 4, CODE + 16), addsub_imm(1, 1, 1, 31, 0, 0),
+                 b(CODE + 12, CODE + 16), fmov, last, RET]   # cmp x0, #0; bl f; cmp x0, #0; b f
+        m = SynthModule(words, mixed, 'asm')
+        text = '\n'.join(m.emit_function(CODE, CODE + 16, {CODE}, {}, {}))
+        assert text.count('c->nzcv = fnz_sub64(&F);') == (2 if last == fcsel else 0), text
+
+
+def program(args, batch=None):
     r = random.Random(args.seed)
     fixed, at = fixed_functions(CODE)
     ext = {k: v[0] for k, v in fixed.items()}
@@ -500,13 +540,37 @@ def main():
     feats_all = ['call', 'svc', 'patch', 'setjmp', 'exit', 'loop']
     for k in range(args.functions):
         feats = set(feats_all) if k % 4 else set(r.sample(feats_all, r.randrange(len(feats_all) + 1)))
-        ws, ps = random_function(r, CODE + 4 * len(words), ext, feats)
+        ws, ps = random_function(r, CODE + 4 * len(words), ext, feats, batch)
         tests.append(CODE + 4 * len(words))
         starts.append(CODE + 4 * len(words))
         words += ws
         patches.update(ps)
+    return r, ext, words, starts, tests, patches
+
+
+def main():
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument('--functions', type=int, default=400)
+    ap.add_argument('--cases', type=int, default=6)
+    ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('--reg-locals', type=int, default=gen.regs.LOCALS)
+    ap.add_argument('--no-callee-saved-trust', action='store_true')
+    ap.add_argument('--show', type=int, default=10)
+    ap.add_argument('--asm-program', metavar='FILE', help='build the standalone AArch64 mixed locals test')
+    ap.add_argument('--run-asm', action='store_true', help='also run the AArch64 program under Unicorn')
+    ap.add_argument('--sysroot', help='optional AArch64 sysroot for clang')
+    args = ap.parse_args()
+    check_flag_search()
+    if args.run_asm and not args.asm_program:
+        ap.error('--run-asm requires --asm-program')
+    if args.asm_program:
+        if args.cases < 1 or args.functions < 0 or args.reg_locals < 0:
+            ap.error('expected positive --cases and nonnegative --functions and --reg-locals')
+        import test_locals_asm
+        return test_locals_asm.build(args)
+    r, ext, words, starts, tests, patches = program(args)
     code = struct.pack(f'<{len(words)}I', *words)
-    work = os.path.join(ROOT, 'build', 'test_locals')
+    work = os.path.join(os.environ.get('SW_TEST_DIR', os.path.join(ROOT, 'build')), 'test_locals')
     os.makedirs(work, exist_ok=True)
     with open(os.path.join(work, 'harness.c'), 'w') as f:
         f.write(HARNESS.replace('0x72fffff000ull', hx(STOP)))

@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <time.h>
 
+#include "../landfall_probe.h"
 #include "../hle.h"
 #include "../kernel.h"
 #include "../prof.h"
@@ -80,7 +81,16 @@ HLE_FUNC("_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7Display
     c->x[0] = 0;
 }
 
-HLE_FUNC("_ZN2nv18InitializeGraphicsEPvm", nv_initialize_graphics) { (void)c; }
+#define NV_INITIALIZE_GRAPHICS_SYMBOL "_ZN2nv18InitializeGraphicsEPvm"
+HLE_FUNC(NV_INITIALIZE_GRAPHICS_SYMBOL, nv_initialize_graphics) {
+    landfall_graphics(c, NV_INITIALIZE_GRAPHICS_SYMBOL, true);
+}
 HLE_FUNC("_ZN2nv16FinalizeGraphicsEv", nv_finalize_graphics) { (void)c; }
-HLE_FUNC("_ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_", nv_set_allocator) { (void)c; }
-HLE_FUNC("_ZN2nv28SetGraphicsDevtoolsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_", nv_set_dt_allocator) { (void)c; }
+#define NV_SET_ALLOCATOR_SYMBOL "_ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_"
+HLE_FUNC(NV_SET_ALLOCATOR_SYMBOL, nv_set_allocator) {
+    landfall_graphics(c, NV_SET_ALLOCATOR_SYMBOL, false);
+}
+#define NV_SET_DT_ALLOCATOR_SYMBOL "_ZN2nv28SetGraphicsDevtoolsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_"
+HLE_FUNC(NV_SET_DT_ALLOCATOR_SYMBOL, nv_set_dt_allocator) {
+    landfall_graphics(c, NV_SET_DT_ALLOCATOR_SYMBOL, false);
+}

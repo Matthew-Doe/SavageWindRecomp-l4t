@@ -106,13 +106,14 @@ def strip(text):
     return text
 
 
-def plan(texts, succ, clean, n_locals=LOCALS, kept=CALLEE_SAVED):
+def plan(texts, succ, clean, n_locals=LOCALS, kept=CALLEE_SAVED, min_refs=1):
     """texts[i]: instruction i's C with markers; succ[i]: successor indices inside the function; clean: instructions
     after which every local equals the Cpu (a call, an SVC or a patch site, which spill and reload on every path
-    through them); n_locals: how many registers to keep in locals; kept: registers a call does not reload."""
+    through them); n_locals: how many registers to keep in locals; kept: registers a call does not reload; min_refs:
+    registers named less often stay in the Cpu (a local costs a load at the entry and stores at the exits)."""
     n = len(texts)
     uses = Counter(r for t in texts for r in refs(t))
-    regs = {r for r, _ in sorted(uses.items(), key=lambda kv: (-kv[1], kv[0]))[:n_locals]}
+    regs = {r for r, n_refs in sorted(uses.items(), key=lambda kv: (-kv[1], kv[0]))[:n_locals] if n_refs >= min_refs}
     writes = [written(t) & regs for t in texts]
     dirty = [set() for _ in range(n)]
     seen = [False] * n

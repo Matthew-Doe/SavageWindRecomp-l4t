@@ -3,6 +3,7 @@
 
 #include "../hle.h"
 #include "../ipc.h"
+#include "../landfall_probe.h"
 
 static void ok_logger(Service *s, IpcReq *req, IpcResp *resp) {
     LOG("[svc] %s cmd %u (ok)\n", s->name, req->cmd);
@@ -35,6 +36,66 @@ SERVICE("pctl:s", pctl_s) { pctl_root(s, req, resp); }
 SERVICE("pctl:a", pctl_a) { pctl_root(s, req, resp); }
 SERVICE("pctl:r", pctl_r) { pctl_root(s, req, resp); }
 
+// ------------------------------------------------------------------ ectx:aw
+// Opened by the SDK during applet setup. The device probe has not observed a
+// command on this session; refuse one instead of returning a fabricated result.
+SERVICE("ectx:aw", ectx_aw) {
+    (void)s;
+    if (landfall_graphics_active()) {
+        LOG("[landfall] refused ectx:aw command %u\n", req->cmd);
+        landfall_stop("refused ectx:aw command");
+    }
+    LOG("[ipc] STUB %s cmd %u (in %u bytes) -> ok\n", s->name, req->cmd, req->data_size);
+    resp->result = 0;
+    resp_size(resp, 0x40);
+}
+
+// ------------------------------------------------------------------ prepo
+// Play reports are optional telemetry. Acknowledge the validated request shapes
+// without uploading anything, and refuse anything else on the live path.
+static void prepo_service(Service *s, IpcReq *req, IpcResp *resp) {
+    switch (req->cmd) {
+    case 10100: case 10101: case 10102: case 10103:
+    case 10104: case 10105: case 10106: case 10107:
+    case 20100: case 20101: case 20102: case 20103:
+    case 10200: case 20200: case 30100: case 30200: case 30500: case 40101:
+        LOG("[prepo] %s cmd %u (%u bytes) acknowledged\n", s->name, req->cmd, req->data_size);
+        break;
+    case 10300:
+        OUT(uint32_t, 0) = 0;
+        resp_size(resp, 4);
+        break;
+    case 10400:
+        OUT(uint64_t, 0) = 0;
+        resp_size(resp, 8);
+        break;
+    case 30300: case 30600:
+        OUT(uint64_t, 0) = 0;
+        OUT(uint64_t, 8) = 0;
+        resp_size(resp, 16);
+        break;
+    case 40100:
+        OUT(uint8_t, 0) = 0;
+        resp_size(resp, 1);
+        break;
+    default:
+        if (landfall_graphics_active()) {
+            LOG("[landfall] refused prepo command %u on %s\n", req->cmd, s->name);
+            landfall_stop("refused prepo command");
+        }
+        LOG("[ipc] STUB %s cmd %u (in %u bytes) -> ok\n", s->name, req->cmd, req->data_size);
+        resp->result = 0;
+        resp_size(resp, 0x40);
+        break;
+    }
+}
+
+SERVICE("prepo:a", prepo_a) { prepo_service(s, req, resp); }
+SERVICE("prepo:a2", prepo_a2) { prepo_service(s, req, resp); }
+SERVICE("prepo:m", prepo_m) { prepo_service(s, req, resp); }
+SERVICE("prepo:s", prepo_s) { prepo_service(s, req, resp); }
+SERVICE("prepo:u", prepo_u) { prepo_service(s, req, resp); }
+
 // ------------------------------------------------------------------ aoc:u
 // The add-on contents set up (services/fs.c: an image per index) are the ones installed; their data is mounted
 // through fsp-srv OpenDataStorageByDataId.
@@ -65,6 +126,8 @@ SERVICE("aoc:u", aoc_u) {
     case 4: case 5: OUT(uint64_t, 0) = fs_aoc_base_id(); resp_size(resp, 8); break;  // GetAddOnContentBaseId
     case 6: case 7: LOG("[aoc] PrepareAddOnContent %u\n", IN(uint32_t, 0)); break;
     case 8: case 10: resp->copy_handles[resp->ncopy++] = new_event_handle(); break;  // ...ListChangedEvent
+    case 11: LOG("[aoc] NotifyMountAddOnContent %llx\n", (unsigned long long)IN(uint64_t, 0)); break;
+    case 50: break;  // CheckAddOnContentMountStatus
     default: ok_logger(s, req, resp);
     }
 }

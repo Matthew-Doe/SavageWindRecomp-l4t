@@ -1,10 +1,14 @@
 // IPC message parsing/serialization and session management.
 #include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "hle.h"
 #include "ipc.h"
+#include "landfall_probe.h"
 
 #ifdef __APPLE__
 extern const ServiceDef __start_services[] __asm__("section$start$__DATA$__services");
@@ -18,6 +22,10 @@ __attribute__((section(".svc$z"), used)) static const ServiceDef __stop_services
 #endif
 
 static void stub_handler(Service *s, IpcReq *req, IpcResp *resp) {
+    if (landfall_graphics_active()) {
+        LOG("[landfall] refused stub request on %s cmd %u\n", s->name, req->cmd);
+        landfall_stop("refused stub request");
+    }
     LOG("[ipc] STUB %s cmd %u (in %u bytes, x%d a%d b%d c%d) -> ok\n", s->name, req->cmd, req->data_size, req->nx,
         req->na, req->nb, req->nc);
     resp->result = 0;
@@ -32,11 +40,30 @@ Service *service_new(const char *name, ServiceHandler h, void *state) {
     return s;
 }
 
-Service *service_lookup(const char *name) {
+static const ServiceDef *find_service(const char *name) {
     const ServiceDef *start = __start_services, *stop = __stop_services;
     __asm__("" : "+r"(start), "+r"(stop));  // separate objects: keep the compiler from reasoning about them
+    if (!name) return NULL;
     for (const ServiceDef *d = start; d < stop; d++)
-        if (d->name && !strcmp(d->name, name)) return service_new(name, d->handler, NULL);
+        if (d->name && !strcmp(d->name, name)) return d;
+    return NULL;
+}
+
+bool service_registered(const char *name) {
+    return find_service(name) != NULL;
+}
+
+bool service_implemented(const Service *s) {
+    return s && s->handler && s->handler != stub_handler;
+}
+
+Service *service_lookup(const char *name) {
+    const ServiceDef *d = find_service(name);
+    if (d) return service_new(name, d->handler, NULL);
+    if (landfall_graphics_active()) {
+        LOG("[landfall] refused stub service %s\n", name);
+        landfall_stop("refused stub service");
+    }
     LOG("[ipc] no HLE implementation for service '%s', using logging stub\n", name);
     return service_new(name, stub_handler, NULL);
 }
@@ -48,6 +75,245 @@ void ipc_return_object(IpcResp *resp, Service *s) { resp->objects[resp->nobjects
 // objects made at once could take the same free slot, and closing one then left the other "missing" (Steam Deck,
 // Continue: the game's resource loading stopped on the failed request). Handlers run without it.
 static pthread_mutex_t g_domain_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// LANDFALL_IPC_INVENTORY=1 prints one compact entry per distinct host-visible
+// IPC request shape, plus up to LF_IPC_INVENTORY_VARIANTS argument variants.
+// It is intended for short PC reference runs that collect the complete service
+// inventory before changing Landfall's fail-closed allowlist. Argument values
+// and descriptor sizes are deliberately kept out of the shape key: one RomFS
+// read offset or file size must not consume a new table slot.
+#define LF_IPC_INVENTORY_SLOTS 1024
+#define LF_IPC_INVENTORY_VARIANTS 32
+#define LF_IPC_INVENTORY_PAYLOAD 16
+#define LF_IPC_INVENTORY_NAME 64
+
+typedef struct {
+    uint64_t hash;
+    uint64_t variant_hash[LF_IPC_INVENTORY_VARIANTS];
+    char session[LF_IPC_INVENTORY_NAME];
+    char object[LF_IPC_INVENTORY_NAME];
+    uint32_t id, type, cmd, data_size;
+    uint8_t domain, nx, na, nb, nc, ncopy, nmove;
+    uint8_t variants;
+    bool variants_full;
+} LfIpcInventoryKey;
+
+static LfIpcInventoryKey lf_ipc_inventory[LF_IPC_INVENTORY_SLOTS];
+static bool lf_ipc_inventory_used[LF_IPC_INVENTORY_SLOTS];
+static unsigned lf_ipc_inventory_new_count;
+static bool lf_ipc_inventory_full;
+static pthread_mutex_t lf_ipc_inventory_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static bool ipc_inventory_enabled(void) {
+    const char *value = getenv("LANDFALL_IPC_INVENTORY");
+    return value && *value && strcmp(value, "0");
+}
+
+static void ipc_inventory_name(char out[LF_IPC_INVENTORY_NAME], const char *name) {
+    snprintf(out, LF_IPC_INVENTORY_NAME, "%s", name ? name : "?");
+}
+
+static uint64_t ipc_inventory_hash_bytes(uint64_t hash, const void *data, size_t size) {
+    const unsigned char *bytes = data;
+    for (size_t i = 0; i < size && bytes; i++) {
+        hash ^= bytes[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static uint64_t ipc_inventory_hash_value(uint64_t hash, uint64_t value) {
+    for (unsigned shift = 0; shift < 64; shift += 8) {
+        hash ^= (value >> shift) & 0xffu;
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static uint64_t ipc_inventory_hash_text(uint64_t hash, const char *text) {
+    return ipc_inventory_hash_bytes(hash, text, strlen(text) + 1);
+}
+
+static uint64_t ipc_inventory_shape_hash(const char *session, const char *object,
+                                         const IpcReq *req, bool domain) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    hash = ipc_inventory_hash_text(hash, session);
+    hash = ipc_inventory_hash_text(hash, object);
+    hash = ipc_inventory_hash_value(hash, req->type);
+    hash = ipc_inventory_hash_value(hash, req->cmd);
+    hash = ipc_inventory_hash_value(hash, req->data_size);
+    hash = ipc_inventory_hash_value(hash, domain ? 1 : 0);
+    hash = ipc_inventory_hash_value(hash, (uint64_t)req->nx);
+    hash = ipc_inventory_hash_value(hash, (uint64_t)req->na);
+    hash = ipc_inventory_hash_value(hash, (uint64_t)req->nb);
+    hash = ipc_inventory_hash_value(hash, (uint64_t)req->nc);
+    hash = ipc_inventory_hash_value(hash, (uint64_t)req->ncopy);
+    hash = ipc_inventory_hash_value(hash, (uint64_t)req->nmove);
+    return hash ? hash : 1;
+}
+
+static uint64_t ipc_inventory_variant_hash(const IpcReq *req) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    hash = ipc_inventory_hash_bytes(hash, req->data, req->data_size);
+    hash = ipc_inventory_hash_value(hash, req->data_size);
+    const IpcBuf *groups[] = {req->x, req->a, req->b, req->c};
+    const int counts[] = {req->nx, req->na, req->nb, req->nc};
+    for (unsigned group = 0; group < 4; group++) {
+        hash = ipc_inventory_hash_value(hash, group);
+        hash = ipc_inventory_hash_value(hash, (uint64_t)counts[group]);
+        for (int i = 0; i < counts[group] && i < 8; i++)
+            hash = ipc_inventory_hash_value(hash, groups[group][i].size);
+    }
+    return hash ? hash : 1;
+}
+
+static void ipc_inventory_payload_text(char *out, size_t size, const IpcReq *req) {
+    static const char hex[] = "0123456789abcdef";
+    size_t at = 0;
+    if (!out || !size) return;
+    if (!req->data || !req->data_size) {
+        snprintf(out, size, "-");
+        return;
+    }
+    size_t bytes = req->data_size < LF_IPC_INVENTORY_PAYLOAD ? req->data_size : LF_IPC_INVENTORY_PAYLOAD;
+    for (size_t i = 0; i < bytes && at + 2 < size; i++) {
+        out[at++] = hex[req->data[i] >> 4];
+        out[at++] = hex[req->data[i] & 0xf];
+    }
+    out[at] = 0;
+}
+
+static void ipc_inventory_sizes_text(char *out, size_t size, const IpcReq *req) {
+    const IpcBuf *groups[] = {req->x, req->a, req->b, req->c};
+    const int counts[] = {req->nx, req->na, req->nb, req->nc};
+    static const char tags[] = "xabc";
+    int at = 0;
+    if (!out || !size) return;
+    out[0] = 0;
+    for (unsigned group = 0; group < 4; group++) {
+        for (int i = 0; i < counts[group] && i < 8 && at < (int)size - 32; i++)
+            at += snprintf(out + at, size - (size_t)at, " %c%d=%llx",
+                           tags[group], i, (unsigned long long)groups[group][i].size);
+        if (counts[group] > 8 && at < (int)size - 32)
+            at += snprintf(out + at, size - (size_t)at, " %cN=%d", tags[group], counts[group]);
+    }
+}
+
+static bool ipc_inventory_observe(const char *session, const char *object,
+                                  const IpcReq *req, const uint32_t *msg, bool domain) {
+    if (!ipc_inventory_enabled()) return false;
+    LfIpcInventoryKey key = {0};
+    ipc_inventory_name(key.session, session);
+    ipc_inventory_name(key.object, object);
+    key.type = req->type;
+    key.cmd = req->cmd;
+    key.data_size = req->data_size;
+    key.domain = domain ? 1 : 0;
+    key.nx = (uint8_t)req->nx;
+    key.na = (uint8_t)req->na;
+    key.nb = (uint8_t)req->nb;
+    key.nc = (uint8_t)req->nc;
+    key.ncopy = (uint8_t)req->ncopy;
+    key.nmove = (uint8_t)req->nmove;
+    key.hash = ipc_inventory_shape_hash(key.session, key.object, req, domain);
+    uint64_t variant_hash = ipc_inventory_variant_hash(req);
+
+    char payload[LF_IPC_INVENTORY_PAYLOAD * 2 + 1];
+    char sizes[1024];
+    ipc_inventory_payload_text(payload, sizeof payload, req);
+    ipc_inventory_sizes_text(sizes, sizeof sizes, req);
+
+    unsigned start = (unsigned)(key.hash % LF_IPC_INVENTORY_SLOTS);
+    unsigned id = 0;
+    bool first = false, variant = false, capped = false;
+    pthread_mutex_lock(&lf_ipc_inventory_lock);
+    for (unsigned probe = 0; probe < LF_IPC_INVENTORY_SLOTS; probe++) {
+        unsigned slot = (start + probe) % LF_IPC_INVENTORY_SLOTS;
+        if (!lf_ipc_inventory_used[slot]) {
+            lf_ipc_inventory_used[slot] = true;
+            lf_ipc_inventory_new_count++;
+            key.id = lf_ipc_inventory_new_count;
+            key.variant_hash[0] = variant_hash;
+            key.variants = 1;
+            lf_ipc_inventory[slot] = key;
+            id = key.id;
+            first = true;
+            pthread_mutex_unlock(&lf_ipc_inventory_lock);
+            goto emit;
+        }
+        LfIpcInventoryKey *old = &lf_ipc_inventory[slot];
+        if (old->hash == key.hash && old->type == key.type && old->cmd == key.cmd &&
+            old->data_size == key.data_size &&
+            old->domain == key.domain && old->nx == key.nx && old->na == key.na &&
+            old->nb == key.nb && old->nc == key.nc && old->ncopy == key.ncopy &&
+            old->nmove == key.nmove &&
+            !strcmp(old->session, key.session) && !strcmp(old->object, key.object)) {
+            id = old->id;
+            for (unsigned i = 0; i < old->variants; i++) {
+                if (old->variant_hash[i] == variant_hash) {
+                    pthread_mutex_unlock(&lf_ipc_inventory_lock);
+                    return false;
+                }
+            }
+            if (old->variants >= LF_IPC_INVENTORY_VARIANTS) {
+                if (!old->variants_full) {
+                    old->variants_full = true;
+                    capped = true;
+                }
+                pthread_mutex_unlock(&lf_ipc_inventory_lock);
+                if (capped)
+                    LOG("[ipc-inventory] #%u variants-full cap=%u\n", id, LF_IPC_INVENTORY_VARIANTS);
+                return false;
+            }
+            old->variant_hash[old->variants++] = variant_hash;
+            variant = true;
+            pthread_mutex_unlock(&lf_ipc_inventory_lock);
+            goto emit;
+        }
+    }
+    if (!lf_ipc_inventory_full) {
+        lf_ipc_inventory_full = true;
+        LOG("[ipc-inventory] full slots=%u; raise LF_IPC_INVENTORY_SLOTS\n",
+            LF_IPC_INVENTORY_SLOTS);
+    }
+    pthread_mutex_unlock(&lf_ipc_inventory_lock);
+    return false;
+
+emit:;
+    char full_hash[32] = "";
+    if (req->data_size > LF_IPC_INVENTORY_PAYLOAD)
+        snprintf(full_hash, sizeof full_hash, " hash=%016llx", (unsigned long long)variant_hash);
+    if (first) {
+        char line[2048], raw[2048];
+        snprintf(line, sizeof line,
+            "[ipc-inventory] #%u service=%s object=%s type=%x domain=%u cmd=%u data=%u "
+            "copy=%u move=%u nx=%u na=%u nb=%u nc=%u payload=%s%s%s",
+            id, key.session, key.object, key.type, key.domain, key.cmd, key.data_size,
+            key.ncopy, key.nmove, key.nx, key.na, key.nb, key.nc, payload, full_hash, sizes);
+        LOG("%s\n", line);
+        int raw_at = snprintf(raw, sizeof raw, "[ipc-inventory] #%u raw service=%s object=%s",
+                              id, key.session, key.object);
+        for (unsigned i = 0; i < 32 && raw_at < (int)sizeof raw - 12; i++)
+            raw_at += snprintf(raw + raw_at, sizeof raw - (size_t)raw_at, " %08x",
+                               msg ? msg[i] : 0);
+        if (raw_at < (int)sizeof raw) LOG("%s\n", raw);
+    } else if (variant) {
+        char line[2048];
+        snprintf(line, sizeof line, "[ipc-inventory] #%u variant payload=%s%s%s",
+                 id, payload, full_hash, sizes);
+        LOG("%s\n", line);
+    }
+    return true;
+}
+
+bool ipc_domain_service_is(const KSession *session, uint32_t id, const char *name) {
+    if (!session || id >= 256) return false;
+    pthread_mutex_lock(&g_domain_lock);
+    const Service *s = session->domain ? session->domain->objs[id] : NULL;
+    bool matches = s && s->handler && !strcmp(s->name, name);
+    pthread_mutex_unlock(&g_domain_lock);
+    return matches;
+}
 
 static uint32_t session_new(Service *s) {
     KSession *k = calloc(1, sizeof *k);
@@ -78,9 +344,17 @@ SERVICE("sm:", sm_handler) {
         break;
     case 1: {  // GetServiceHandle(name)
         char name[9] = {0};
+        if (landfall_graphics_active() && req->data_size < 8) {
+            LOG("[ipc] truncated GetService request\n");
+            landfall_stop("truncated GetService request");
+        }
         memcpy(name, req->data, 8);
         LOG("[sm] GetService %s\n", name);
-        ipc_return_object(resp, service_lookup(name));
+        if (landfall_graphics_active() && !strcmp(name, "nvdrv")) {
+            ipc_return_object(resp, landfall_open_nvdrv(req->data, req->data_size));
+        } else {
+            ipc_return_object(resp, service_lookup(name));
+        }
         break;
     }
     default:
@@ -179,17 +453,20 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
         req.cmd = req.type - 16;
         req.data = (const uint8_t *)raw;
         req.data_size = raw_words * 4;
+        ipc_inventory_observe(sess->svc->name, sess->svc->name, &req, msg, false);
         sess->svc->handler(sess->svc, &req, &resp);
         return tipc_write_response(msg, req.type, &resp);
     }
     uint8_t *payload = (uint8_t *)aligned;
     bool dom = false;  // response is domain-wrapped
+    uint32_t payload_size = raw_words * 4 > 32 ? raw_words * 4 - 32 : 0;
     if (req.type == 4 || req.type == 6) {
         if (sess->domain) {
             dom = true;
             uint8_t dcmd = payload[0];
             uint8_t nin = payload[1];
             uint16_t dsize = *(uint16_t *)(payload + 2);
+            payload_size = dsize >= 16 ? dsize - 16 : 0;
             req.domain_obj = *(uint32_t *)(payload + 4);
             if (dcmd == 2) {  // close object
                 if (req.domain_obj < 256) {
@@ -213,20 +490,25 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
         }
         req.cmd = *(uint32_t *)(payload + 8);
         req.data = payload + 16;
-        req.data_size = raw_words * 4 > 32 ? raw_words * 4 - 32 : 0;
+        req.data_size = payload_size;
         Service *target = sess->svc;
+        char object_name[LF_IPC_INVENTORY_NAME];
+        ipc_inventory_name(object_name, sess->svc->name);
         if (sess->domain) {
             pthread_mutex_lock(&g_domain_lock);
             target = req.domain_obj < 256 ? sess->domain->objs[req.domain_obj] : NULL;
+            if (target) ipc_inventory_name(object_name, target->name);
             pthread_mutex_unlock(&g_domain_lock);
             if (!target) {
                 LOG("[ipc] domain object %u missing on %s (cmd %u)\n", req.domain_obj, sess->svc->name, req.cmd);
                 return 0xE401;
             }
         }
+        ipc_inventory_observe(sess->svc->name, object_name, &req, msg, dom);
         target->handler(target, &req, &resp);
     } else if (req.type == 5 || req.type == 7) {  // control
         req.cmd = *(uint32_t *)(payload + 8);
+        ipc_inventory_observe(sess->svc->name, sess->svc->name, &req, msg, false);
         LOG("[ipc] control %u on %s (handle %x)\n", req.cmd, sess->svc->name, handle);
         switch (req.cmd) {
         case 0:  // ConvertCurrentObjectToDomain

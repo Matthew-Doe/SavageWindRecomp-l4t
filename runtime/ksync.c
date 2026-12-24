@@ -69,7 +69,8 @@ static void ksync_setup(void) {
     long us = 20;
     if (getenv("SAVAGEWIND_KSYNC_SPIN")) us = atol(getenv("SAVAGEWIND_KSYNC_SPIN"));
     int cpus = plat_cpu_count();
-    g_spin_ns = cpus < 6 || us < 0 ? 0 : (uint64_t)us * 1000;
+    if (cpus < 6 && !getenv("SAVAGEWIND_KSYNC_SPIN")) us = 0;  // (few cores: only when asked for)
+    g_spin_ns = us < 0 ? 0 : (uint64_t)us * 1000;
     __atomic_store_n(&g_mode, mode, __ATOMIC_RELEASE);
 }
 static inline int mode(void) {

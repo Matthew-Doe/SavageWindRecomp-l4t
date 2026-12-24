@@ -10,6 +10,10 @@ lowering doesn't model the cumulative exception bits or QC).
 Usage: test_simd.py [--encodings N] [--cases K] [--seed S] [--jobs J] [--no-validity] [--filter HEX/MASK] [--locals]
 
 --locals: each instruction runs as gen.py --locals makes it (registers and flags in C locals, gen.single_with_locals).
+
+--asm-program FILE --sysroot DIR: cross-compile a standalone Linux/AArch64 test of the assembly batches.
+Runs every access-table encoding alone and in shared-register batches against native instructions,
+including FPSR. Run FILE without arguments on the target. --seed and --cases apply to this mode too.
 """
 import argparse
 import functools
@@ -27,8 +31,9 @@ from collections import Counter, defaultdict
 import unicorn as uc
 from unicorn import arm64_const as A
 
-from gen import single_with_locals
+from gen import MIXED_LOCALS, single_with_locals
 from lifter import Lifter, Unsupported, emit_asm_batch
+import test_simd_asm
 
 print = functools.partial(print, flush=True)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -272,7 +277,7 @@ def host_unpredictable(w):
     """--simd asm runs each instruction on the host CPU: encodings the architecture leaves CONSTRAINED UNPREDICTABLE,
     which Unicorn executes but an AArch64 CPU may refuse (Apple's: SIGILL) and no compiler emits, are not tested there.
     SIMD loads of a register pair into the same register (LDP / LDNP with Rt == Rt2)."""
-    if (w >> 27) & 7 == 0b101 and (w >> 26) & 1 and (w >> 22) & 1:  # load/store pair, SIMD&FP, load
+    if is_ldst(w) and (w >> 27) & 7 == 0b101 and (w >> 26) & 1 and (w >> 22) & 1:  # pair, SIMD&FP, load
         return (w & 31) == ((w >> 10) & 31)
     return False
 
@@ -317,6 +322,8 @@ def main():
     ap.add_argument('--cases', type=int, default=8)
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
+    ap.add_argument('--asm-program', metavar='FILE', help='build the standalone AArch64 batch test')
+    ap.add_argument('--sysroot', metavar='DIR', help='AArch64 Linux sysroot for --asm-program')
     ap.add_argument('--no-validity', action='store_true', help='skip the full validity enumeration')
     ap.add_argument('--filter', help='only encodings with (w & MASK) == VAL, as VAL/MASK in hex')
     ap.add_argument('--show', type=int, default=40)
@@ -328,6 +335,11 @@ def main():
                     help='extra compiler flags for the lifted tests')
     args = ap.parse_args()
     r = random.Random(args.seed)
+    test_simd_asm.check_transfers()
+    if args.asm_program:
+        if not args.sysroot or args.cases < 1:
+            ap.error('--asm-program requires --sysroot and a positive --cases')
+        return test_simd_asm.build(args, r, candidates, host_unpredictable)
     t0 = time.time()
     if args.simd == 'asm' and platform.machine().lower() not in ('arm64', 'aarch64'):
         sys.exit('--simd asm runs the guest instructions natively: an AArch64 host only')
@@ -390,9 +402,12 @@ def main():
     bodies = []
     for i, w in enumerate(pick):
         ins = lifter.lift(w, CODE + 4 * i)
-        code_i = emit_asm_batch([ins.asm]) if ins.kind == 'asm' else ins.code  # (--simd asm: as gen.py renders it)
+        code_i = ins.code
+        if ins.kind == 'asm':
+            code_i = emit_asm_batch([ins.asm], operands=args.locals and MIXED_LOCALS)
         bodies.append(single_with_locals(code_i) if args.locals else code_i)
-    work = os.path.join(ROOT, 'build', 'test_simd' + ('_locals' if args.locals else ''))
+    work = os.path.join(os.environ.get('SW_TEST_DIR', os.path.join(ROOT, 'build')),
+                        'test_simd' + ('_locals' if args.locals else ''))
     os.makedirs(work, exist_ok=True)
     t1 = time.time()
     exe = compile_tests(work, bodies, args.jobs, args.cflags, args.simd)

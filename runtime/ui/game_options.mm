@@ -39,6 +39,7 @@
 extern "C" {
 #include "../achievements.h"
 #include "../input_bind.h"
+#include "../landfall_probe.h"
 #include "../language.h"
 #include "../game_sites.h"
 #include "../nvn/output_scale.h"
@@ -3280,7 +3281,8 @@ extern "C" void rt_pause_ach_text(uint64_t str) {
 static bool old_ui(void) {
     static int env = -1;
     if (env < 0) env = getenv("SAVAGEWIND_GAME_OPTIONS_SCREEN") && atoi(getenv("SAVAGEWIND_GAME_OPTIONS_SCREEN"));
-    return env || g_settings.old_ui;
+    // The Savage Wind menu is drawn by the Vulkan backend. With Landfall it would open unseen.
+    return env || g_settings.old_ui || landfall_graphics_active();
 }
 
 // The System page's button handler (id = the button pressed): the id it goes on with

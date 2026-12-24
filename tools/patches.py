@@ -1741,8 +1741,7 @@ def _gyro_scene_actor(gen, a):
 def _menu_wrap(gen, a):
     assert _word(gen, a) == 0xaa1403e0, hex(_word(gen, a))  # mov x0, x20
     # (Like every patch site it runs on the Cpu: with gen.py --locals the registers are spilled before it, so c->sp is
-    # the guest sp the runtime calls the game's functions on. A function's locals, sp_ among them, exist only when it
-    # keeps registers in locals, which a function with SIMD asm batches never does: the aarch64 build, #909.)
+    # the guest sp the runtime calls the game's functions on, whether or not the function keeps sp in a local, #909.)
     return ('{ extern uint64_t rt_menu_wrap(Cpu *, uint64_t, uint64_t, uint32_t); '
             'c->x[0] = rt_menu_wrap(c, c->x[20], c->x[19], (uint32_t)c->x[22]); }'
             f'  /* {a:#x}: mov x0, x20 (UI focus search result: menus wrap around) */')

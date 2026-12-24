@@ -22,6 +22,7 @@
 
 #include "../../kernel.h"
 #include "../../control.h"
+#include "../../landfall_probe.h"
 #include "../../prof.h"
 #include "../../platform.h"
 #include "shaders.h"
@@ -11515,6 +11516,7 @@ static void exec_list(uint64_t handle, int depth) {
 }
 
 void backend_execute(uint64_t handle) {
+    if (landfall_graphics_active()) landfall_forbidden_call(LF_VULKAN, __func__);
     readbacks_apply();
     ubo_check_done(false);  // (SAVAGEWIND_VK_UBO_CHECK: as soon after each submission is done as the lists come)
     SW_ZONE("backend_execute");

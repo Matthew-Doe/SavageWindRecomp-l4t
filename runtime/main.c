@@ -4,12 +4,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef SW_LANDFALL_BUILD
+#include <signal.h>
+#endif
 #ifdef _WIN32
 #include <io.h>
 #else
 #include <unistd.h>
 #endif
 
+#include "landfall_probe.h"
+#include "landfall_input.h"
 #include "gamelib.h"
 #include "achievements.h"
 #include "paths.h"
@@ -144,7 +149,19 @@ void backend_reset(void);             // renderer: GPU idle, game textures and a
 void backend_guest_memory_reset(void);  // renderer: guest memory was replaced (re-wrap the heap)
 void backend_clear_window(void);      // a black frame while the game is down
 
+#ifdef SW_LANDFALL_BUILD
+static volatile sig_atomic_t landfall_exit_signal;
+
+static void landfall_on_exit_signal(int signum) {
+    landfall_exit_signal = signum;
+}
+#endif
+
 static void reboot_idle(void) {  // (main thread, while guest threads stop) keep the window alive
+    if (landfall_graphics_active()) {
+        landfall_probe_present_pump();
+        return;
+    }
     SDL_Event e;
     while (SDL_PollEvent(&e))
         if (e.type == SDL_EVENT_QUIT) { LOG("window closed\n"); exit(0); }
@@ -154,11 +171,17 @@ static void teardown(void) {
     extern void prof_shutdown(void);
     prof_shutdown();  // finish sampling before guest thread handles or the game library can be replaced
     uint64_t t0 = plat_now_ns();
+    bool landfall = landfall_graphics_active();
     kernel_stop_threads(reboot_idle);
-    extern void nvn_queue_idle(void);
-    nvn_queue_idle();  // (runtime/nvn/objects.c: what the game submitted has run)
-    backend_clear_window();
-    backend_reset();
+    if (landfall) {
+        landfall_shutdown();
+        landfall_probe_present_shutdown();
+    } else {
+        extern void nvn_queue_idle(void);
+        nvn_queue_idle();  // (runtime/nvn/objects.c: what the game submitted has run)
+        backend_clear_window();
+        backend_reset();
+    }
     const ResetFn *start = __start_resets, *stop = __stop_resets;
     __asm__("" : "+r"(start), "+r"(stop));  // separate objects: keep the compiler from reasoning about them
     int n = 0;
@@ -166,7 +189,7 @@ static void teardown(void) {
         if (*p) { (*p)(); n++; }
     kernel_reset();
     if (!plat_reset_guest(GUEST_LO, GUEST_HI)) FATAL("cannot reset guest memory\n");
-    backend_guest_memory_reset();
+    if (!landfall) backend_guest_memory_reset();
     g_nmodules = 0;
     g_reboot = RT_REBOOT_NONE;
     LOG("[reboot] game torn down in %llums (%d reset hooks)\n", (unsigned long long)((plat_now_ns() - t0) / 1000000), n);
@@ -183,6 +206,16 @@ static void boot(const char *root) {
 
     char why[512];
     if (!gamelib_load(root, why, sizeof why)) FATAL("%s\n", why);
+#ifdef __linux__
+    // The value is the megabytes to move from the front, where a link order can put the busy functions. all: everything.
+    const char *huge_code = getenv("SAVAGEWIND_LANDFALL_HUGE_CODE");
+    size_t huge_code_mb = huge_code ? strtoul(huge_code, NULL, 10) : 0;
+    if (sw_graphics_is_landfall() && huge_code && (huge_code_mb || !strcmp(huge_code, "all"))) {
+        uint64_t start = plat_now_ns();
+        size_t bytes = plat_huge_code((const void *)(uintptr_t)gamelib_tables()->modules[0].fns[0], huge_code_mb << 20);
+        LOG("[landfall] huge pages for the game code: %zu MB in %.0f ms\n", bytes >> 20, (double)(plat_now_ns() - start) / 1e6);
+    }
+#endif
     codemods_load(reboot_idle);
     loader_load(exefs);
     { extern void fs_title_version_patch(void); fs_title_version_patch(); }  // (runtime/services/fs.c)
@@ -427,9 +460,53 @@ int main(int argc, char **argv) {
     // -dev (or --dev; a Steam launch option too): the console's developer commands and cheats, as SAVAGEWIND_DEV=1
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "-dev") || !strcmp(argv[i], "--dev")) setenv("SAVAGEWIND_DEV", "1", 1);
+    const char *probe = getenv("SAVAGEWIND_LANDFALL_PROBE");
+    bool probe_requested = probe && strcmp(probe, "0");
+    if (probe_requested) {
+#if defined(__linux__) && defined(__aarch64__)
+        if ((strcmp(probe, "1") && strcmp(probe, "device")) || argc != 1) return 2;
+#else
+        fprintf(stderr, "Landfall probe requires ARM64 Linux\n");
+        return 2;
+#endif
+    }
+    const char *graphics_env = getenv("SAVAGEWIND_GRAPHICS");
+    const char *graphics_value = graphics_env;
+    if (probe_requested) {
+        if (graphics_env && *graphics_env && strcmp(graphics_env, "landfall")) {
+            fprintf(stderr, "[graphics] SAVAGEWIND_LANDFALL_PROBE conflicts with SAVAGEWIND_GRAPHICS=%s\n",
+                    graphics_env);
+            return 2;
+        }
+        graphics_value = "landfall";
+    }
+    enum sw_graphics_mode graphics_mode = SW_GRAPHICS_UNRESOLVED;
+    char graphics_why[256];
+    if (!sw_graphics_resolve(graphics_value, SW_GRAPHICS_BUILD_SUPPORT, &graphics_mode,
+                             graphics_why, sizeof graphics_why) ||
+        !sw_graphics_commit(graphics_mode, graphics_why, sizeof graphics_why)) {
+        fprintf(stderr, "[graphics] %s\n", graphics_why);
+        return 2;
+    }
+    // The Vulkan backend turns this on with its CPU option mask (nvn/vulkan/exec.c), which Landfall never reads.
+    // SAVAGEWIND_LANDFALL_DISPATCH_FAST=0: the old dispatch.
+    if (graphics_mode == SW_GRAPHICS_LANDFALL) {
+        const char *fast = getenv("SAVAGEWIND_LANDFALL_DISPATCH_FAST");
+        g_opt_dispatch_fast = !fast || strcmp(fast, "0");
+        LOG("[landfall] dispatch fast=%d\n", g_opt_dispatch_fast);
+    }
+    LOG("[graphics] backend=%s%s\n", sw_graphics_mode_name(graphics_mode),
+        graphics_env && *graphics_env ? "" : " (default)");
     control_init();
     const char *root = "extracted";  // (in the data root)
-    bool skip_launcher = getenv("SAVAGEWIND_NO_LAUNCHER") || getenv("SAVAGEWIND_INPUT");  // tests boot straight in
+    if (probe_requested) {
+        landfall_device_probe = !strcmp(probe, "device");
+        landfall_probe = true;
+        LOG("[landfall] SDK lookup probe, no renderer\n");
+    }
+    if (landfall_graphics_active()) landfall_memory_startup();
+    bool skip_launcher = landfall_graphics_active() || getenv("SAVAGEWIND_NO_LAUNCHER") ||
+                         getenv("SAVAGEWIND_INPUT");  // tests boot straight in
     bool config = false, game_first = false;
     static char arg_root[1024];
     const char *dump = NULL, *seed_out = NULL, *game_src = NULL;
@@ -529,6 +606,10 @@ int main(int argc, char **argv) {
         }
         return launcher_prepare(root, game_src);
     }
+    if (landfall_graphics_active() && (precompile || seed_out)) {
+        fprintf(stderr, "[graphics] the landfall backend does not support shader precompilation or pipeline seed export\n");
+        return 2;
+    }
 #ifndef SW_METAL
     if (precompile) return precompile_shaders(root, precompile_if_needed);
     if (seed_out) return export_pipeline_seed(root, seed_out);
@@ -542,7 +623,8 @@ int main(int argc, char **argv) {
     // A plain start goes straight into the game once the game files are set up and the game code built from them
     // matches this build; the start screen only when there is something to set up, or when asked for.
     start_step("checking the game files");
-    int mode = config ? LAUNCHER_CONFIG : skip_launcher || launcher_game_ready(root) ? LAUNCHER_NONE : LAUNCHER_SETUP;
+    int mode = landfall_graphics_active() ? LAUNCHER_NONE :
+               config ? LAUNCHER_CONFIG : skip_launcher || launcher_game_ready(root) ? LAUNCHER_NONE : LAUNCHER_SETUP;
     // A release (runtime/post_update.h): the first start of a new version finishes setting it up first (the shader caches
     // go now, before Vulkan opens them), and a plain start opens Savage Wind Configuration, where updates are offered.
     if (!skip_launcher && !getenv("SAVAGEWIND_HIDDEN")) {
@@ -559,7 +641,8 @@ int main(int argc, char **argv) {
     // folder from another PC): with Precompile all shaders on, the start screen precompiles them first, on its
     // overlay (Esc / B stops it: what is done stays), and goes on into the game. Otherwise the first play stutters
     // while they compile, and only Game Files says why.
-    if (mode == LAUNCHER_NONE && !skip_launcher && !getenv("SAVAGEWIND_HIDDEN") && g_settings.precompile_shaders &&
+    if (!landfall_graphics_active() && mode == LAUNCHER_NONE && !skip_launcher &&
+        !getenv("SAVAGEWIND_HIDDEN") && g_settings.precompile_shaders &&
         shader_precompile_available()) {
         extern void ui_window_init_hidden(void);
         start_step("the shader precompile check");
@@ -574,11 +657,12 @@ int main(int argc, char **argv) {
     // (tests of the start screen - screenshots, setup and delete runs - show it: the configuration screen, or
     // SAVAGEWIND_LAUNCHER_MODE=setup / config)
     const char *test_mode = getenv("SAVAGEWIND_LAUNCHER_MODE");
-    if (test_mode || getenv("SAVAGEWIND_LAUNCHER_SHOT") || getenv("SAVAGEWIND_LAUNCHER_EXTRACT") ||
-        getenv("SAVAGEWIND_LAUNCHER_SETUP") || getenv("SAVAGEWIND_LAUNCHER_DELETE"))
+    if (!landfall_graphics_active() &&
+        (test_mode || getenv("SAVAGEWIND_LAUNCHER_SHOT") || getenv("SAVAGEWIND_LAUNCHER_EXTRACT") ||
+         getenv("SAVAGEWIND_LAUNCHER_SETUP") || getenv("SAVAGEWIND_LAUNCHER_DELETE")))
         mode = test_mode && !strcmp(test_mode, "setup") ? LAUNCHER_SETUP : LAUNCHER_CONFIG;
 #ifdef _WIN32
-    if (mode == LAUNCHER_NONE) {
+    if (mode == LAUNCHER_NONE && !landfall_graphics_active()) {
         // Select the GPU before the game's SetHeapSize chooses eager or lazy backing. (Hidden: shown with the boot
         // picture's first frame, boot_splash_start, not as an empty black window while the game code loads.)
         extern void ui_window_init_hidden(void);
@@ -586,6 +670,14 @@ int main(int argc, char **argv) {
     }
 #endif
     start_step(mode == LAUNCHER_NONE ? "the game" : "Savage Wind Configuration");
+#ifdef SW_LANDFALL_BUILD
+    if (landfall_graphics_active()) {
+        struct sigaction action = {.sa_handler = landfall_on_exit_signal, .sa_flags = SA_RESTART};
+        sigemptyset(&action.sa_mask);
+        if (sigaction(SIGINT, &action, NULL) || sigaction(SIGTERM, &action, NULL))
+            FATAL("cannot install Landfall shutdown handlers\n");
+    }
+#endif
     for (;;) {
         if (mode != LAUNCHER_NONE) {
             launcher_run(root, mode);
@@ -614,10 +706,50 @@ int main(int argc, char **argv) {
         // the start screen's picture, moving, until the game's title screen is up (vulkan/device.c; a window made
         // already: Windows, or back from the start screen)
         extern void boot_splash_start(void);
-        boot_splash_start();
+        if (!landfall_graphics_active()) boot_splash_start();
 #endif
         { extern void launcher_swmm_mods_apply(void); launcher_swmm_mods_apply(); }  // (SWMM+'s mods: runtime/ui/launcher.mm)
         boot(root);
+        if (landfall_probe) {
+            // The game runs on a guest thread. Do not start the Vulkan UI.
+            // Device mode runs beyond lookup. Keep time for cleanup before the 95 s harness watchdog.
+            uint64_t budget = landfall_device_probe ? 85000000000ull : 60000000000ull;
+            uint64_t deadline = plat_now_ns() + budget;
+            while (!rt_reboot_requested() && !landfall_stop_requested() && plat_now_ns() < deadline) {
+#ifdef SW_LANDFALL_BUILD
+                if (landfall_exit_signal) {
+                    landfall_request_shutdown();
+                    break;
+                }
+#endif
+                landfall_probe_present_pump();
+                SDL_Delay(5);
+            }
+            if (!rt_reboot_requested() && !landfall_stop_requested()) {
+                const char *reason = landfall_device_probe ? "SDK device probe timed out" : "SDK lookup timed out";
+                LOG("[landfall] %s\n", reason);
+                landfall_request_stop(reason);
+            }
+        }
+        if (landfall_graphics_active()) {
+            while (!rt_reboot_requested() && !landfall_stop_requested()) {
+#ifdef SW_LANDFALL_BUILD
+                if (landfall_exit_signal) {
+                    landfall_request_shutdown();
+                    break;
+                }
+                landfall_input_tick(plat_now_ns());
+#endif
+                landfall_probe_present_pump();
+                SDL_Delay(5);
+            }
+            landfall_probe_present_pump();
+            teardown();
+            sc_lock_drop(save_lock);
+            if (landfall_stop_requested()) return landfall_exit_status();
+            mode = LAUNCHER_NONE;
+            continue;
+        }
         int kind = ui_run();  // window and input on the main thread; returns when a reboot is requested
         teardown();
         sc_lock_drop(save_lock);

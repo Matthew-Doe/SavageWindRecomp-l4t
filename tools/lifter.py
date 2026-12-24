@@ -5,6 +5,7 @@ either re-emitted as inline assembly (simd='asm', AArch64 hosts), with guest V r
 loaded from / stored to the Cpu struct around each batch, so their semantics are
 bit-exact by construction, or lowered to portable C (simd='c', tools/simd_c.py + runtime/simd.h).
 """
+import os
 import struct
 
 # Cpu struct offsets (must match runtime/cpu.h)
@@ -147,16 +148,347 @@ class Insn:
         self.asm = asm        # AsmInsn for 'asm'
 
 
+def _asm_access_table():
+    """Arm DDI 0487G.a C4.1.4-6 (decode), C6/C7 (operation), C1.2 (register writes).
+    Armv8.0-A, as on Cortex-A57: no FEAT_AFP/FPCR.NEP. A scalar or 64-bit
+    vector result clears unused bits. A lane or Vpart[d,1] write preserves them.
+
+    Only the bits in 'variable' may vary. Lowercase d/n/m/a are V fields, h is
+    the four-bit indexed Rm, t the table starting at Rn, v the load/store list.
+    Uppercase D/N/M are remapped GPR fields and f is NZCV. Unknown words use
+    the original conservative decoder, including its overestimate of V fields.
+    """
+    table = {}
+    d, n, a, m = 31, 31 << 5, 31 << 10, 31 << 16
+    dn, dnm = d | n, d | n | m
+
+    def add(base, variable, reads, writes='d'):
+        entries = table.setdefault(~variable, {})
+        assert not (base & variable) and base not in entries
+        assert set(reads) <= set('dnmahtvNMf') and set(writes) <= set('dvDNf')
+        entries[base] = reads, writes
+
+    def add_shift(base, width, u, op):
+        code = base | width << 16 | op << 11
+        reads = 'dn' if op in (2, 6, 8) or (op == 10 and u) else 'n'
+        if u and op in (0, 2, 8, 10):
+            # USHR/USRA/SRI by the full width discard the source. SLI #0
+            # replaces every bit. Split the other shifts by highest offset bit.
+            add(code, dn, {0: '', 2: 'd', 8: 'd', 10: 'n'}[op])
+            for bit in range(width.bit_length() - 1):
+                add(code | 1 << (16 + bit), dn | ((1 << bit) - 1) << 16, reads)
+        else:
+            add(code, dn | (width - 1) << 16, reads)
+
+    # Scalar floating point: one, two, three sources, immediate, compare and select.
+    for size in (0, 1):
+        fp = 0x1e200000 | size << 22
+        for op in (0, 1, 2, 3, 5 - size, 7, 8, 9, 10, 11, 12, 14, 15):  # MOV/ABS/NEG/SQRT/CVT/RINT
+            add(fp | op << 15 | 0x4000, dn, 'n')
+        for op in range(9):  # FMUL through FNMUL
+            add(fp | op << 12 | 0x800, dnm, 'nm')
+        for op in (0, 0x8000, 0x200000, 0x208000):  # FMADD/FMSUB/FNMADD/FNMSUB
+            add(0x1f000000 | size << 22 | op, dnm | a, 'nma')
+        add(fp | 0x1000, d | 0xff << 13, '')  # FMOV immediate
+        for e in (0, 16):
+            add(fp | 0x2000 | e, n | m, 'nm', 'f')  # FCMP(E)
+            add(fp | 0x2008 | e, n, 'n', 'f')      # against zero
+        for cond in range(16):  # AL and NV always pass ConditionHolds
+            for e in (0, 16):
+                add(fp | 0x400 | e | cond << 12, n | m | 15, 'nmf' if cond < 14 else 'nm', 'f')  # FCCMP(E)
+            add(fp | 0xc00 | cond << 12, dnm, 'nmf' if cond < 14 else 'n')  # FCSEL
+
+        for sf in (0, 1):
+            conv = fp | sf << 31
+            for op in (0, 1, 4, 5, 8, 9, 16, 17, 24, 25):  # FCVT{N,A,P,M,Z}{S,U}
+                add(conv | op << 16, dn, 'n', 'D')
+            for op in (2, 3):  # SCVTF, UCVTF
+                add(conv | op << 16, dn, 'N')
+            fixed = (conv ^ 0x200000) | (0 if sf else 0x8000)
+            scale = (63 if sf else 31) << 10
+            for op in (2, 3, 24, 25):
+                add(fixed | op << 16, dn | scale, 'N' if op < 4 else 'n', 'd' if op < 4 else 'D')
+            if sf == size:
+                add(conv | 0x60000, dn, 'n', 'D')  # FMOV W,S / X,D
+                add(conv | 0x70000, dn, 'N')
+    for op in (4, 5):
+        add(0x1ee04000 | op << 15, dn, 'n')  # FCVT S/D,H
+    add(0x9eae0000, dn, 'n', 'D')  # FMOV X,V.D[1]
+    add(0x9eaf0000, dn, 'dN')      # FMOV V.D[1],X
+
+    # AdvSIMD copy. imm5's lowest set bit selects the lane width.
+    for size in range(4):
+        lane = 1 << (16 + size)
+        index = m & ~(2 * lane - 1)
+        add(0x5e000400 | lane, dn | index, 'n')  # scalar DUP
+        add(0x6e000400 | lane, dn | index | (index >> 6), 'dn')  # INS element
+        add(0x4e001c00 | lane, dn | index, 'dN')  # INS general
+        for q in (0, 1):
+            copy = 0x0e000400 | q << 30 | lane
+            if size < 3 or q:
+                add(copy, dn | index, 'n')  # DUP element
+                add(copy | 0x800, dn, 'N')  # DUP general
+            if size < 2 + q:
+                add(copy | 0x2800, dn | index, 'n', 'D')  # SMOV
+            if (size == 3) == q:
+                add(copy | 0x3800, dn | index, 'n', 'D')  # UMOV
+
+    for q in (0, 1):
+        vec = 0x0e000000 | q << 30
+        for length in range(4):
+            add(vec | length << 13, dnm, 'tm')          # TBL
+            add(vec | length << 13 | 0x1000, dnm, 'dtm')  # TBX
+        add(vec | 0x20000000, dnm | (15 if q else 7) << 11, 'nm')  # EXT
+        for size in range(3 + q):
+            for op in (1, 2, 3, 5, 6, 7):  # UZP/TRN/ZIP
+                add(vec | size << 22 | op << 12 | 0x800, dnm, 'nm')
+
+        for u in (0, 1):
+            base = vec | u << 29
+            for cmode in range(15 if u and not q else 16):  # MOVI/MVNI/FMOV, ORR/BIC immediate
+                merge = cmode < 12 and cmode & 1
+                add(base | 0x1000400 | cmode << 12, dn | 7 << 16, 'd' if merge else '')
+
+            # Three same. BSL/BIT/BIF, SABA/UABA, MLA/MLS and FMLA/FMLS accumulate.
+            for size in range(4):
+                same = base | size << 22 | 0x200400
+                add(same | 3 << 11, dnm, 'dnm' if u and size else 'nm')  # logical
+                if size < 3 or q:
+                    for op in (1, 5, 6, 7, 8, 9, 10, 11, 16, 17) + (() if u else (23,)):
+                        add(same | op << 11, dnm, 'nm')
+                if size < 3:
+                    for op in (0, 2, 4, 12, 13, 14, 15, 18, 20, 21):
+                        add(same | op << 11, dnm, 'dnm' if op in (15, 18) else 'nm')
+                    if not u or size == 0:  # MUL / PMUL
+                        add(same | 19 << 11, dnm, 'nm')
+                if size in (1, 2):
+                    add(same | 22 << 11, dnm, 'nm')  # SQDMULH/SQRDMULH
+                if not (size & 1) or q:
+                    fp_ops = {(0, 0): (24, 25, 26, 27, 28, 30, 31), (0, 1): (24, 25, 26, 30, 31),
+                              (1, 0): (24, 26, 27, 28, 29, 30, 31), (1, 1): (24, 26, 28, 29, 30)}
+                    for op in fp_ops[u, size >> 1]:
+                        add(same | op << 11, dnm, 'dnm' if op == 25 else 'nm')
+
+            # Three different: long/wide, (R)ADDHN/(R)SUBHN, absolute difference and multiply.
+            for size in range(3):
+                diff = base | size << 22 | 0x200000
+                for op in (0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12):
+                    merge = op in (5, 8, 10) or (q and op in (4, 6))
+                    add(diff | op << 12, dnm, 'dnm' if merge else 'nm')
+                if not u and size:
+                    for op in (9, 11, 13):
+                        add(diff | op << 12, dnm, 'nm' if op == 13 else 'dnm')
+
+                # Two-register narrowing: XTN/SQXTUN, SQXTN/UQXTN, FCVTN/FCVTXN.
+                misc = diff | 0x800
+                for op in (18, 20):
+                    add(misc | op << 12, dn, 'dn' if q else 'n')
+                if size in ((1,) if u else (0, 1)):
+                    add(misc | 22 << 12, dn, 'dn' if q else 'n')
+                if size < 2 and not u:
+                    add(misc | 23 << 12, dn, 'n')  # FCVTL/FCVTL2
+
+            # Shift by immediate. immh:immb's highest set bit selects element width.
+            for size in range(3 + q):
+                width = 8 << size
+                shift = base | 0x1000400
+                for op in (0, 2, 4, 6, 10, 14) + ((8, 12) if u else ()):
+                    add_shift(shift, width, u, op)
+                if size < 3:
+                    for op in (16, 17, 18, 19):  # (R)SHRN, saturating narrows and ...2
+                        add(shift | width << 16 | op << 11, dn | (width - 1) << 16, 'dn' if q else 'n')
+                    add_shift(shift, width, u, 20)  # SSHLL/USHLL
+                if size >= 2:
+                    for op in (28, 31):  # fixed-point conversions
+                        add_shift(shift, width, u, op)
+
+    # AdvSIMD scalar three same/different, and scalar shifts. A scalar narrow
+    # writes part 0, even though bit 30 is set in all scalar encodings.
+    for u in (0, 1):
+        for size in range(4):
+            base = 0x5e200000 | u << 29 | size << 22
+            ops = (1, 5, 9, 11)  # saturating add/sub and shifts
+            if size == 3:
+                ops += (6, 7, 8, 10, 16, 17)
+            if size in (1, 2):
+                ops += (22,)
+                if not u:
+                    for op in (9, 11, 13):  # SQDMLAL/SQDMLSL/SQDMULL
+                        add(base | op << 12, dnm, 'nm' if op == 13 else 'dnm')
+            if u:
+                ops += (28, 29) if size < 2 else (26, 28, 29)
+            else:
+                ops += (27, 28, 31) if size < 2 else (31,)
+            for op in ops:
+                add(base | op << 11 | 0x400, dnm, 'nm')
+
+            width = 8 << size
+            shift = 0x5f000400 | u << 29
+            ops = (12, 14) if u else (14,)
+            if size >= 2:
+                ops += (28, 31)
+            if size == 3:
+                ops += (0, 2, 4, 6, 8, 10) if u else (0, 2, 4, 6, 10)
+            else:
+                ops += (16, 17, 18, 19) if u else (18, 19)
+            for op in ops:
+                add_shift(shift, width, u, op)
+
+    # Two-register miscellaneous (scalar and vector) and reductions.
+    for form in (0x0e200800, 0x4e200800, 0x5e200800):
+        scalar = form == 0x5e200800
+        q = bool(form & 1 << 30)
+        for u in (0, 1):
+            for size in range(4):
+                base = form | u << 29 | size << 22
+                ops = ()
+                if scalar or size != 3 or q:
+                    ops += (3, 7)  # SUQADD/USQADD, SQABS/SQNEG
+                    if not scalar or size == 3:
+                        ops += (8, 9, 11) if u else (8, 9, 10, 11)
+                if scalar and size < 3:
+                    ops += (18, 20) if u else (20,)
+                    if u and size == 1:
+                        ops += (22,)  # FCVTXN
+                if not scalar and size < 3:
+                    ops += (2, 4, 6)  # ADDLP, CLS/CLZ, ADALP
+                    if u:
+                        ops += (0, 5, 19) if size < 2 else (19,)
+                    else:
+                        ops += (0, 1, 5) if size == 0 else (0,)
+                if q or not (size & 1):  # FP conversion, rounding, compare, reciprocal
+                    ops += (26, 27, 29)
+                    if size < 2:
+                        ops += (28,) if scalar else (24, 25, 28)
+                    else:
+                        ops += (12, 13) if u else (12, 13, 14)
+                        if not scalar:
+                            ops += (15, 25, 31) if u else (15, 24, 25)
+                            if size == 2:
+                                ops += (28,)
+                        elif not u:
+                            ops += (31,)
+                for op in ops:
+                    add(base | op << 12, dn, 'dn' if op in (3, 6) else 'n')
+
+                if scalar and u:
+                    reduce = (12, 13, 15) if size < 2 else (12, 15)
+                elif scalar:
+                    reduce = (27,) if size == 3 else ()
+                else:
+                    reduce = ()
+                    if size < 2 + q:
+                        reduce = (3, 10, 26) if u else (3, 10, 26, 27)
+                    if u and q and size in (0, 2):
+                        reduce += (12, 15)
+                for op in reduce:
+                    add(base | 0x100000 | op << 12, dn, 'n')
+
+    # Indexed multiply. H:L:M selects the halfword; M is part of Rm only for S/D.
+    for base in (0x0f000000, 0x4f000000, 0x5f000000):
+        for size in (1, 2):
+            src = 'nh' if size == 1 else 'nm'
+            ops = (3, 7, 11, 12, 13)
+            if base != 0x5f000000:
+                ops += (2, 6, 8, 10, 0x20, 0x22, 0x24, 0x26, 0x2a)
+            for op in ops:
+                code = base | size << 22 | (op & 0x20) << 24 | (op & 15) << 12
+                merge = (op & 15) in (0, 2, 3, 4, 6, 7)
+                add(code, dnm | 0x200800, 'd' + src if merge else src)
+        for size in ((2,) if base == 0x0f000000 else (2, 3)):
+            fields = dnm | 0x800 | (0x200000 if size == 2 else 0)
+            for op in (0x1000, 0x5000, 0x9000, 0x20009000):  # FMLA/FMLS/FMUL/FMULX
+                add(base | size << 22 | op, fields, 'dnm' if op < 0x9000 else 'nm')
+
+    # CRC32{,C}{B,H,W,X}
+    for op in range(8):
+        add((0x9ac04000 if op % 4 == 3 else 0x1ac04000) | op << 10, dnm, 'NM', 'D')
+
+    # SIMD&FP memory. All remapped GPRs supply addresses, only Rn takes writeback.
+    def mem(base, fields, wb=False, lane=False):
+        add(base, fields, 'vNM', 'N' if wb else '')
+        add(base | 1 << 22, fields, 'vNM' if lane else 'NM', 'vN' if wb else 'v')
+
+    for size in range(3):
+        add(0x1c000000 | size << 30, 0xffffff, '', 'v')  # literal
+        for mode in range(4):  # STNP/LDNP, post-index, offset, pre-index
+            mem(0x2c000000 | size << 30 | mode << 23, 0x3fffff, mode in (1, 3))
+    for opc in (0, 0x40000000, 0x80000000, 0xc0000000, 0x800000):  # B/H/S/D/Q
+        mem(0x3d000000 | opc, 0x3fffff)  # unsigned offset
+        for mode in (0, 1, 3):  # unscaled, post-index, pre-index
+            mem(0x3c000000 | opc | mode << 10, dn | 0x1ff000, mode != 0)
+        for option in (2, 3, 6, 7):  # register offset
+            mem(0x3c200800 | opc | option << 13, dnm | 0x1000)
+
+    # LD/ST1-4, with or without post-index. Lane loads preserve all other lanes.
+    for post in (0, 1):
+        base = 0x0c000000 | post << 23
+        fields = dn | (m if post else 0)
+        for q in (0, 1):
+            for op in (0, 2, 4, 6, 7, 8, 10):
+                for size in range(4 if q or op in (2, 6, 7, 10) else 3):
+                    mem(base | q << 30 | op << 12 | size << 10, fields, post)
+        for count in range(4):
+            single = base | 0x1000000 | (count & 1) << 21 | (count >> 1) << 13
+            for op, index in ((0, 0x1c00), (0x4000, 0x1800), (0x8000, 0x1000), (0x8400, 0)):
+                mem(single | op, fields | 1 << 30 | index, post, lane=True)
+            for size in range(4):
+                add(single | 0x40c000 | size << 10, fields | 1 << 30, 'NM', 'vN' if post else 'v')  # LDnR
+    return table
+
+
+ASM_ACCESS = _asm_access_table()
+ASM_FULL = os.environ.get('SAVAGEWIND_ASM_FULL') == '1'
+# gen.py caches every lifted instruction in a module. Share the common sets.
+_NO_REGS = frozenset()
+_DEST = tuple(frozenset((i,)) for i in range(32))
+_GPR_FIELD = {0: 'D', 5: 'N', 16: 'M'}
+
+
+def asm_access(w):
+    # LDP/LDNP with identical destinations is CONSTRAINED UNPREDICTABLE.
+    if (w & 0x3e400000) == 0x2c400000 and bits(w, 0, 5) == bits(w, 10, 5):
+        return None
+    for mask, entries in ASM_ACCESS.items():
+        access = entries.get(w & mask)
+        if access is not None:
+            return access
+    return None
+
+
 class AsmInsn:
     """An FP/SIMD instruction to pass through as inline asm."""
-    __slots__ = ('word', 'vregs', 'gprs', 'flags', 'consts')
+    __slots__ = ('word', 'vregs', 'gprs', 'flags', 'consts', 'vread', 'vwrite', 'gread', 'gwrite', 'fread', 'fwrite')
 
-    def __init__(self, word, vregs, gprs, flags=False, consts=None):
+    def __init__(self, word, vregs, gprs, flags=False, consts=None, literal=None):
         self.word = word
-        self.vregs = vregs    # set of V register numbers touched
+        self.vregs = vregs    # conservative set for unknown encodings and SAVAGEWIND_ASM_FULL
         self.gprs = gprs      # list of (bit position, guest reg or 'sp')
         self.flags = flags
         self.consts = consts or []  # list of (bit position, constant) loaded into scratch
+
+        access = asm_access(word if literal is None else literal)
+        if access is None:
+            self.vread = self.vwrite = vregs
+            self.gread = self.gwrite = {g for _, g in gprs}
+            self.fread = self.fwrite = flags
+            return
+
+        reads, writes = access
+        rd, rn, rm = word & 31, bits(word, 5, 5), bits(word, 16, 5)
+        if 'v' in reads:
+            self.vread = vregs
+        else:
+            fields = {'d': rd, 'n': rn, 'm': rm, 'h': rm & 15, 'a': bits(word, 10, 5)}
+            self.vread = {fields[r] for r in reads if r in fields}
+            if 't' in reads:
+                self.vread.update((rn + i) % 32 for i in range(bits(word, 13, 2) + 1))
+        self.vwrite = vregs if 'v' in writes else _DEST[rd] if 'd' in writes else _NO_REGS
+        # Filter by field before coalescing aliases. gprs already excludes ZR and
+        # the immediate post-index sentinel, and distinguishes SP from X31.
+        self.gread = {g for pos, g in gprs if _GPR_FIELD[pos] in reads} if gprs else _NO_REGS
+        self.gwrite = {g for pos, g in gprs if _GPR_FIELD[pos] in writes} if gprs else _NO_REGS
+        self.fread, self.fwrite = 'f' in reads, 'f' in writes
 
 
 def is_fp_simd_dp(w):
@@ -324,11 +656,16 @@ class Lifter:
             if crn == 3 and op1 == 3 and rt == 31:  # barriers
                 if op2 == 2:
                     return Insn('op', 'c->excl_addr = ~0ull;')
+                if op2 == 4 and not self.sc:  # DSB: wait for cache maintenance to complete
+                    return Insn('op', '__asm__ volatile("dsb sy" ::: "memory");')
                 return Insn('op', '__atomic_thread_fence(__ATOMIC_SEQ_CST);')
             raise Unsupported(f'pstate/system {w:08x}')
         if op0 == 1:  # SYS
             if not L and op1 == 3 and crn == 7 and crm == 4 and op2 == 1:  # DC ZVA
                 return Insn('op', f'memset((void*)(uintptr_t)({X(rt)} & ~63ull), 0, 64);')
+            if not self.sc and not L and op1 == 3 and crn == 7 and crm in (10, 14) and op2 == 1:
+                op = 'cvac' if crm == 10 else 'civac'
+                return Insn('op', f'__asm__ volatile("dc {op}, %0" :: "r"({X(rt)}) : "memory");')
             return Insn('op', '/* cache maintenance */')
         key = (op0, op1, crn, crm, op2)
         if L:  # MRS
@@ -491,7 +828,7 @@ class Lifter:
             size, o = {0: (2, 1), 1: (3, 1), 2: (0, 3)}[opc]
             addr = pc + sext(bits(w, 5, 19), 19) * 4
             new = (size << 30) | 0x3D000000 | (o << 22) | (31 << 5) | rt
-            return Insn('asm', asm=AsmInsn(new, {rt}, [], consts=[(5, addr)]))
+            return Insn('asm', asm=AsmInsn(new, {rt}, [], consts=[(5, addr)], literal=w))
         if bits(w, 31, 1) == 0 and bits(w, 24, 6) in (0b001100, 0b001101):  # structures
             post = bits(w, 23, 1)
             rn, rm = bits(w, 5, 5), bits(w, 16, 5)
@@ -684,16 +1021,36 @@ def cond_expr(cond):
     return f'COND_{COND_NAMES[cond].upper()}(c)' if cond < 14 else '1'
 
 
-def emit_asm_batch(batch):
-    """Emit one inline-asm block for a run of FP/SIMD instructions."""
-    vregs = set()
+def emit_asm_batch(batch, full=ASM_FULL, operands=False, conds=None):
+    """Emit one inline-asm block for a run of FP/SIMD instructions. operands: general registers and flags go in and
+    out as asm operands, set from and stored to c->x[n], c->sp and c->nzcv in the C around the block, where gen.py's
+    passes (tools/regs.py, tools/flags.py) can put them on locals. Vector registers stay in the Cpu. conds ({EQ:
+    variable}, with operands): the only uses of the flags the batch leaves, as outputs of their own."""
+    vload, vstore, gload, gstore = set(), set(), set(), set()
+    fload = fstore = False
+    for a in batch:
+        if full:
+            vload.update(a.vregs)
+            gload.update(g for _, g in a.gprs)
+            fload |= a.flags
+            continue
+        # Read before write, even for aliases. A partial write reads its old
+        # destination, so afterwards the entire register is available too.
+        vload.update(a.vread - vstore)
+        gload.update(a.gread - gstore)
+        fload |= a.fread and not fstore
+        vstore.update(a.vwrite)
+        gstore.update(a.gwrite)
+        fstore |= a.fwrite
+    if full:
+        vstore, gstore, fstore = vload, gload, fload
+
     gmap = {}
     consts = []
     words = []
-    flags = any(a.flags for a in batch)
+    flags = fload or fstore
     pool = [r for r in SCRATCH if not (flags and r == 16)]  # (x16 holds NZCV around the batch: never a guest reg's)
     for a in batch:
-        vregs |= a.vregs
         w = a.word
         for pos, g in a.gprs:
             if g not in gmap:
@@ -708,30 +1065,84 @@ def emit_asm_batch(batch):
             consts.append((s, val))
             w = (w & ~(31 << pos)) | (s << pos)
         words.append(w)
+    if operands:
+        return _asm_operands(words, gmap, consts, vload, vstore, gload, gstore, fload, fstore, conds)
+
     lines = []
     ins = ['"r"(c)']
     for g, s in gmap.items():
+        if g not in gload:
+            continue
         off = OFF_SP if g == 'sp' else OFF_X + 8 * g
         lines.append(f'ldr x{s}, [%0, #{off}]')
     for i, (s, val) in enumerate(consts):
         ins.append(f'"r"({hx(val)})')
         lines.append(f'mov x{s}, %{len(ins) - 1}')
-    for v in sorted(vregs):
+    for v in sorted(vload):
         lines.append(f'ldr q{v}, [%0, #{OFF_V + 16 * v}]')
-    if flags:
+    if fload:
         lines.append(f'ldr x16, [%0, #{OFF_NZCV}]')
         lines.append('msr nzcv, x16')
     lines += [f'.inst 0x{x:08x}' for x in words]
-    if flags:
+    if fstore:
         lines.append('mrs x16, nzcv')
         lines.append(f'str x16, [%0, #{OFF_NZCV}]')
-    for v in sorted(vregs):
+    for v in sorted(vstore):
         lines.append(f'str q{v}, [%0, #{OFF_V + 16 * v}]')
     for g, s in gmap.items():
+        if g not in gstore:
+            continue
         off = OFF_SP if g == 'sp' else OFF_X + 8 * g
         lines.append(f'str x{s}, [%0, #{off}]')
-    clob = [f'"v{v}"' for v in sorted(vregs)]
+    clob = [f'"v{v}"' for v in sorted(vload | vstore)]
     clob += [f'"x{s}"' for s in sorted(set(gmap.values()) | {s for s, _ in consts} | ({16} if flags else set()))]
+    # Even dead results can change host FPSR. A batch can also access arbitrary
+    # guest memory through its address registers, beyond the Cpu object.
     clob += ['"cc"', '"memory"']
     body = '\\n\\t'.join(lines)
     return f'__asm__ volatile("{body}" :: {", ".join(ins)} : {", ".join(clob)});'
+
+
+def _asm_operands(words, gmap, consts, vload, vstore, gload, gstore, fload, fstore, conds):
+    # The words name their registers, so each operand is a variable bound to its scratch register. Compilers promise
+    # that binding only at an asm statement with the variable as an operand, and any call may change the register
+    # before it: the variables live in this block only, and the flags (a helper call, after tools/flags.py) come
+    # first. A W result needs no care: writing Wn clears the upper half of Xn, and the output is all of Xn.
+    before, after, ins, outs = [], [], [], []
+    if vload or vstore:
+        ins.append('[cpu] "r"(c)')
+    pack = fstore and conds is None
+    if fload or pack:
+        before.append('uint64_t nz_' + (' = c->nzcv;' if fload else ';'))
+        if pack:
+            outs.append('[nz] "+&r"(nz_)' if fload else '[nz] "=&r"(nz_)')
+            after.append('c->nzcv = nz_;')
+        else:
+            ins.append('[nz] "r"(nz_)')
+    # (not flag outputs, "=@ccgt": clang 23 can branch on one after an instruction of its own has changed the flags)
+    outs += [f'[{cond.lower()}] "=&r"({var})' for cond, var in (conds or {}).items()]
+    for g, s in gmap.items():
+        cpu = 'c->sp' if g == 'sp' else f'c->x[{g}]'
+        before.append(f'register uint64_t b{s} __asm__("x{s}"){f" = {cpu}" if g in gload else ""};')
+        if g in gstore:
+            # (early clobber: written before c's last use, the stores of the vector registers)
+            outs.append(f'"{"+&r" if g in gload else "=&r"}"(b{s})')
+            after.append(f'{cpu} = b{s};')
+        else:
+            ins.append(f'"r"(b{s})')
+    for s, val in consts:
+        before.append(f'register uint64_t b{s} __asm__("x{s}") = {hx(val)};')
+        ins.append(f'"r"(b{s})')
+
+    lines = [f'ldr q{v}, [%[cpu], #{OFF_V + 16 * v}]' for v in sorted(vload)]
+    if fload:
+        lines.append('msr nzcv, %[nz]')
+    lines += [f'.inst 0x{w:08x}' for w in words]
+    if pack:
+        lines.append('mrs %[nz], nzcv')
+    lines += [f'cset %w[{cond}], {cond}' for cond in map(str.lower, conds or ())]
+    lines += [f'str q{v}, [%[cpu], #{OFF_V + 16 * v}]' for v in sorted(vstore)]
+    clob = [f'"v{v}"' for v in sorted(vload | vstore)] + ['"cc"', '"memory"']
+    body = '\\n\\t'.join(lines)
+    asm = f'__asm__ volatile("{body}" : {", ".join(outs)} : {", ".join(ins)} : {", ".join(clob)});'
+    return ' '.join(['{', *before, asm, *after, '}'])
